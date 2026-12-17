@@ -39,7 +39,8 @@ class FakeSlack:
 
 
 class FakeRepo:
-    def __init__(self) -> None:
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
         self.commits: list[tuple[str, dict[str, str]]] = []
         self.index: list[dict[str, Any]] = []
 

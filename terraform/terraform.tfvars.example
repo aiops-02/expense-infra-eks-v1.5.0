@@ -27,8 +27,9 @@ alert_email_platform = "to_email"      # critical platform alerts and [INCIDENT]
 # The agent posts incidents to this incoming webhook. The existing alert channel's URL is fine.
 slack_webhook_aiops = "https://hooks.slack.com/services/..."
 
-# Fine-grained PAT, Contents: read & write on aiops-02/expense-incidents ONLY (README "AIOps agent: setup").
-github_incidents_token = "github_pat_..."
+# Optional. Left out = the agent does not commit RCAs: copy them with scripts/get-incidents.sh and commit by hand.
+# To let the agent commit: fine-grained PAT, Contents: read & write on aiops-02/expense-incidents ONLY.
+# github_incidents_token = "github_pat_..."
 
 # Optional: fine-grained PAT, Contents: read on the 4 repos + expense-incidents. The repos are public, so
 # empty = anonymous (60 requests/hour, no code search). Recommended once you investigate often.

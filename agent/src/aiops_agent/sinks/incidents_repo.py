@@ -47,6 +47,11 @@ class IncidentsRepo:
         self._redact_emails = redact_emails
 
     @property
+    def enabled(self) -> bool:
+        """False when no incidents token is configured: the agent then only writes local files."""
+        return bool(self._token)
+
+    @property
     def _token(self) -> str:
         return self._token_src() if callable(self._token_src) else self._token_src
 

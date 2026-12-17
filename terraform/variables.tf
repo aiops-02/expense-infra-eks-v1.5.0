@@ -455,13 +455,14 @@ variable "github_read_token" {
 }
 
 variable "github_incidents_token" {
-  description = "Fine-grained PAT with Contents: read and write on the incidents repo ONLY. The agent commits incident RCAs with it."
+  description = "Optional. Empty (default) = the agent does NOT commit: it writes the RCA files on its PVC and you copy them out with scripts/get-incidents.sh and commit by hand. Set a fine-grained PAT (Contents: read and write on the incidents repo ONLY) to let the agent commit itself."
   type        = string
   sensitive   = true
+  default     = ""
 
   validation {
-    condition     = can(regex("^(github_pat_|ghs_)", var.github_incidents_token))
-    error_message = "github_incidents_token must be a fine-grained token (github_pat_...)."
+    condition     = var.github_incidents_token == "" || can(regex("^(github_pat_|ghs_)", var.github_incidents_token))
+    error_message = "github_incidents_token must be empty or a fine-grained token (github_pat_...)."
   }
 }
 

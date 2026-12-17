@@ -27,6 +27,7 @@
 > 8. **Incidents repo (§7.1):** if the repo is empty, the first commit goes through the Contents API (bootstrap);
 >    after that every change is one Git Data API commit.
 > 9. **Repos (§2.1):** Claude Code did not create or push the GitHub repos. Both are local git repos, ready to push.
+> 10. **RCAs are committed by hand (user decision).** `github_incidents_token` is optional and empty by default. Without it the agent writes the incident files only to `/data/incidents-repo/` on its PVC, reads past incidents from that local `index.json`, and its Slack messages name the file instead of linking to it. `scripts/get-incidents.sh` copies the files out to commit. Setting the token turns on the §7 commits unchanged.
 
 # Spec: expense-infra-eks v1.5.0 — the AIOps incident agent
 

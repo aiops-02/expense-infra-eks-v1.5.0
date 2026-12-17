@@ -18,7 +18,7 @@ Everything in v1.4.0, plus the **AIOps incident agent** ([docs/aiops-agent.md](d
   - Network: NetworkPolicy, enforced by the VPC CNI network policy engine (`enableNetworkPolicy`, new).
 - **Terraform.**
   - New `terraform/aiops-agent.tf`, providers `grafana/grafana ~> 5.3` and `hashicorp/random ~> 3.9`.
-  - New variables: `slack_webhook_aiops` and `github_incidents_token` are required. `github_read_token` is optional (the repos are public). `enable_aiops_agent`, model, timers and budget have defaults.
+  - New variables: `slack_webhook_aiops` is required. `github_incidents_token` is optional: empty (the default) means the agent writes RCAs to its PVC and you commit them by hand (`scripts/get-incidents.sh`). `github_read_token` is optional (the repos are public). `enable_aiops_agent`, model, timers and budget have defaults.
   - New outputs `aiops_agent_webhook`, `aiops_agent_role_arn`, `aiops_rbac_check`. `repo_url` default → v1.5.0.
 - **Self-observability.** ServiceMonitor; alerts `AIOpsAgentDown`, `AIOpsWebhookFailing`, `AIOpsBedrockNotReady`, `AIOpsInvestigationsFailing`, `AIOpsDailyBudgetExhausted`, `AIOpsSlackOrGitHubErrors`; dashboard **Platform / AIOps agent**.
 - **Checks.**

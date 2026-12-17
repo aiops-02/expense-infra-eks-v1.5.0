@@ -5,7 +5,7 @@ The AIOps agent runs in namespace `monitoring`. Alertmanager sends it every aler
 1. It waits **2 minutes** so that related alerts collect into one incident.
 2. It posts `🔴 [INC-…] OPENED — investigating` to Slack.
 3. It investigates **read-only**, using metrics, logs, traces, Kubernetes objects and events, Grafana dashboards, CloudWatch ALB metrics, the GitHub repos and past incidents.
-4. It posts an RCA summary to Slack and commits the full Markdown RCA to the **incidents repo**.
+4. It posts an RCA summary to Slack and writes the full Markdown RCA to its disk. **You** copy the RCA files out with `scripts/get-incidents.sh` and commit them to the **incidents repo** yourself (manual for now; §2.3). The agent can also commit them itself (§5.8).
 5. It watches the incident for **1 hour**. A new alert in that hour gets a follow-up investigation in the context of the incident.
 
 The model is **Claude Sonnet 5.5 on Claude in Amazon Bedrock** (`anthropic.claude-sonnet-5-5`, endpoint `bedrock-mantle`).
@@ -28,11 +28,11 @@ The agent never changes anything. Every remediation in an RCA is a suggestion wi
 | Grafana | **read**: service account `aiops-agent`, role **Viewer**; only `/api/search`, `/api/dashboards/uid/…`, `/api/datasources`, `/api/annotations` | Grafana RBAC plus an endpoint allowlist in `tools/grafana.py` |
 | AWS | **read**: CloudWatch `GetMetricData`/`ListMetrics`/`DescribeAlarms`; ELB `Describe*` (target health). **Write:** `bedrock-mantle:CreateInference` only, only for `bedrock_model_id` (and `bedrock_fallback_model_id` if set) | IAM role `expense-eks-aiops-agent` via EKS Pod Identity, no access keys ([`aiops-agent.tf`](../terraform/aiops-agent.tf)) |
 | GitHub app/infra repos | **read**: files, commits, code search in `github_read_repos` | repo allowlist in code; optional read-only token |
-| GitHub `expense-incidents` | **write**: commits to `incidents/**.md`, `index.md`, `index.json` on `main` | fine-grained token with Contents read/write on that repo only; path prefix enforced in `sinks/incidents_repo.py` |
+| GitHub `expense-incidents` | **read** (past incidents, anonymous: the repo is public). **No write** while `github_incidents_token` is empty (the default: you commit by hand). With the token: commits to `incidents/**.md`, `index.md`, `index.json` on `main` | fine-grained token with Contents read/write on that repo only; path prefix enforced in `sinks/incidents_repo.py` |
 | Slack | **write**: POST to one incoming webhook (`slack_webhook_aiops`) | the webhook URL can only post to its channel |
 | Its own PVC | **write**: SQLite state at `/data` | read-only root filesystem, non-root, all capabilities dropped |
 
-The four write paths (Slack, the incidents repo, Bedrock inference, its PVC) are the only ones by design.
+The write paths are Slack, Bedrock inference and its PVC; the incidents repo is a fourth only if you give it the token (§5.8). There are no others, by design.
 
 **Prompt injection:** log lines, repo files and old RCAs are untrusted. The prompt says to treat them as data, and the agent has no write tools. The worst case is a misleading RCA, and every RCA lists its evidence queries so a human can check them.
 
@@ -61,7 +61,9 @@ An incoming webhook cannot thread replies or edit messages. Every agent message 
 
 ### 2.3 The incidents repo `aiops-02/expense-incidents` (public)
 
-A starter copy is prepared locally at `C:\devops\aiops-02\expense-incidents` (README, TEMPLATE, empty index), already committed. Push it:
+**For now you commit the RCAs by hand.** The agent writes every incident file (and `index.json`, `index.md`) on its PVC under `/data/incidents-repo/`, in the same layout as the repo. Slack messages name the file instead of linking to GitHub.
+
+A starter copy is prepared locally at `C:\devops\aiops-02\expense-incidents` (README, TEMPLATE, empty index), already committed. Push it once:
 
 ```bash
 cd C:/devops/aiops-02/expense-incidents
@@ -70,7 +72,18 @@ git remote add origin https://github.com/aiops-02/expense-incidents.git
 git push -u origin main
 ```
 
-Then protect `main`: **Settings → Branches → Add rule → `main`**: block force pushes and deletions. Do not require pull requests; the agent commits directly.
+Then protect `main`: **Settings → Branches → Add rule → `main`**: block force pushes and deletions.
+
+After an incident (or whenever you like), copy the agent's files and commit them:
+
+```bash
+cd C:/devops/aiops-02/expense-infra-eks-v1.5.0
+scripts/get-incidents.sh                 # kubectl exec + tar into ../expense-incidents (or pass a folder)
+cd ../expense-incidents
+git status && git add -A && git commit -m "incidents: $(date -u +%F)" && git push
+```
+
+Commit them regularly. The agent searches the repo's `index.json` for past incidents, so an incident helps later investigations only once it is pushed. The local copy on the PVC is lost if the PVC is deleted (§5.7).
 
 ### 2.4 GitHub tokens (fine-grained personal access tokens)
 
@@ -78,10 +91,10 @@ Create them at **GitHub → Settings → Developer settings → Fine-grained tok
 
 | tfvars variable | Repository access | Permissions | Required? |
 | --- | --- | --- | --- |
-| `github_incidents_token` | **Only** `expense-incidents` | Contents: **Read and write** (Metadata: read is added automatically) | yes |
+| `github_incidents_token` | **Only** `expense-incidents` | Contents: **Read and write** (Metadata: read is added automatically) | **no, not used for now** (you commit by hand). Only if the agent should commit itself (§5.8) |
 | `github_read_token` | `expense-infra-eks-v1.5.0`, `expense-backend-v1`, `expense-frontend-v1`, `expense-mysql-v1`, `expense-incidents` | Contents: **Read-only** | optional: the repos are public. Without it the agent reads anonymously (60 requests/hour, no code search). Recommended once you run drills often |
 
-They are two tokens on purpose. A fine-grained token's permissions apply to every repo it covers, so one token with write access would also be able to write to the app repos.
+You need neither token to start. If you add the write token later, keep the two tokens separate: a fine-grained token's permissions apply to every repo it covers, so one token with write access would also be able to write to the app repos.
 
 ### 2.5 Build and push the image (Docker Hub)
 
@@ -97,9 +110,9 @@ The image must be **public** on Docker Hub, because the nodes have no pull secre
 ### 2.6 `terraform.tfvars`
 
 ```hcl
-slack_webhook_aiops    = "https://hooks.slack.com/services/..."   # the existing alert channel
-github_incidents_token = "github_pat_..."                         # expense-incidents only, Contents RW
-# github_read_token    = "github_pat_..."                         # optional, read-only
+slack_webhook_aiops = "https://hooks.slack.com/services/..."   # the existing alert channel (the only required new value)
+# github_read_token  = "github_pat_..."                         # optional, read-only
+# github_incidents_token = ""                                   # empty = you commit RCAs by hand (default)
 # aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.0"
 ```
 
@@ -152,7 +165,7 @@ From the workstation, `scripts/check.sh --live` also runs:
 
 **Quick test without breaking anything:** `scripts/replay-alert.sh agent/tests/fixtures/mysql-down.json`.
 
-The test opens a real incident (Slack messages, a Bedrock call, a commit). The RCA should say that MySQL looks healthy: the alert is fake, and finding that out is the correct answer.
+The test opens a real incident (Slack messages, a Bedrock call, a file on the PVC). The RCA should say that MySQL looks healthy: the alert is fake, and finding that out is the correct answer.
 
 **Real end-to-end test:** drill **08-mysql-down**.
 
@@ -163,7 +176,7 @@ kubectl -n expense scale statefulset mysql --replicas=0      # drills/08-mysql-d
 Expected result:
 - **~2 min 15 s:** one `🔴 [INC-…] OPENED` message, not one per alert.
 - **~5-10 min:** `🧭 [INC-…] RCA — …`, naming MySQL scaled to 0 as the root cause and `BackendCannotReachMySQL`, the 5xx alerts and the probe alerts as effects.
-- **In the incidents repo:** `incidents/YYYY/MM/INC-…md` and an updated `index.md`.
+- **On the agent's PVC:** `incidents/YYYY/MM/INC-…md` and an updated `index.md`. `scripts/get-incidents.sh` copies them into `../expense-incidents` for you to commit.
 - **After you undo the drill (`--replicas=1`):** the resolved alerts appear in the timeline. 60 minutes after the RCA the incident is closed: `✅ CLOSED`, or `⚠️ CLOSED — still firing` if something still fires.
 
 | # | Drill | Expected |
@@ -265,7 +278,7 @@ The model rules the code follows are documented at the top of `agent/src/aiops_a
 
 | Secret | How |
 | --- | --- |
-| GitHub tokens (expire!) | create a new fine-grained token, put it in `terraform.tfvars`, run `terraform apply` (the agent picks it up within about a minute), then delete the old token on GitHub. If a token expires, `AIOpsSlackOrGitHubErrors` fires (commits fail) |
+| GitHub tokens, if used (expire!) | create a new fine-grained token, put it in `terraform.tfvars`, run `terraform apply` (the agent picks it up within about a minute), then delete the old token on GitHub. If a token expires, `AIOpsSlackOrGitHubErrors` fires (commits fail) |
 | Slack webhook | new URL in `slack_webhook_aiops`, then `terraform apply` |
 | Alertmanager → agent bearer token | `terraform apply -replace='random_password.aiops_webhook[0]'`. Both the Alertmanager secret and the agent's Secret get the new value in the same apply |
 | Grafana token | `terraform apply -replace='grafana_service_account_token.aiops_agent[0]'` |
@@ -317,7 +330,8 @@ The Anthropic SDK (`anthropic[bedrock]`) provides `AnthropicBedrockMantle` and t
 | Pod `CrashLoopBackOff` right after apply | the image is not on Docker Hub, or is private (§2.5) |
 | `AIOpsWebhookFailing` | the agent pod is down, or the NetworkPolicy blocks Alertmanager: `kubectl -n monitoring get netpol aiops-agent -o yaml`, and the vpc-cni `enableNetworkPolicy` setting |
 | Investigations fail with `model refused (category …)` | Sonnet 5.5's safety classifiers declined (security-looking log lines can trigger this). Enable the Sonnet 5 fallback (§2.1, §5.2) |
-| No commit in the incidents repo | token expired or missing access (`aiops_github_errors_total`); the repo is empty (the agent bootstraps it, but a README first is cleaner); branch protection requires PRs (remove that rule) |
+| `get-incidents.sh` copies nothing | no incident has reached `opened` yet, or the PVC was recreated: `kubectl -n monitoring exec deploy/aiops-agent -- ls -R /data/incidents-repo` |
+| (agent commits, §5.8) No commit in the incidents repo | token expired or missing access (`aiops_github_errors_total`); the repo is empty (the agent bootstraps it, but a README first is cleaner); branch protection requires PRs (remove that rule) |
 | Too many incidents for one problem | raise `aiops_group_wait_seconds`; check the alert `for:` durations |
 | Daily budget reached | `aiops_daily_token_budget`; look at the token panel to see which incidents used it |
 | Grafana service account fails on apply | this machine's IP is not in `admin_cidrs`, or Grafana's DNS/ALB is not ready yet: rerun `terraform apply` |
@@ -327,6 +341,14 @@ The Anthropic SDK (`anthropic[bedrock]`) provides `AnthropicBedrockMantle` and t
 The agent's state (incidents, timers, what was already posted) is in SQLite on the PVC `aiops-agent-data`. The Markdown files in GitHub are the long-term record.
 
 To start fresh, scale the Deployment to 0, delete the PVC, then run `terraform apply`. Open incidents are then forgotten (no CLOSED message).
+
+
+### 5.8 Later: let the agent commit RCAs itself
+
+1. Create the fine-grained token (§2.4: `expense-incidents` only, Contents read/write).
+2. Set `github_incidents_token` in `terraform.tfvars` and run `terraform apply`. The agent reads the token file on use, so no restart is needed.
+
+From then on, each change is one commit (`INC-…: opened|rca|follow-up N|closed`), and the Slack messages link to the file on GitHub. The agent keeps writing the local copy as well. Before you switch, pull the repo once with your manual commits in it: the agent merges its index with the repo's `index.json`, so keep the two in step.
 
 ---
 

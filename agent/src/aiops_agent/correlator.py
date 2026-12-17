@@ -11,12 +11,14 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from . import metrics as m
 from .config import Settings
 from .investigator import Result, first_message
 from .rca import FOLLOWUP_SCHEMA, RCA_SCHEMA, index_entry, render_index_md, render_markdown, slug
+from .redact import redact
 from .store import SEVERITY_RANK, Alert, Incident, Store, iso, parse
 from .webhook import AMPayload, normalise_ts
 
@@ -31,6 +33,8 @@ class RepoLike(Protocol):
     async def commit(self, files: dict[str, str], message: str) -> bool: ...
     async def read_index(self) -> list[dict[str, Any]]: ...
     def file_url(self, path: str) -> str: ...
+    @property
+    def enabled(self) -> bool: ...
 
 
 class InvestigatorLike(Protocol):
@@ -218,7 +222,7 @@ class Correlator:
                 [f"*Alerts:* {', '.join(sorted({a.alertname for a in alerts}))}",
                  ("*Dashboards:* " + ", ".join(f"{self.s.grafana_public_url}{d}" for d in dashboards))
                  if dashboards else "",
-                 f"Evidence gathered so far: {self.repo.file_url(inc.path or '')}",
+                 self._ref(inc_id, inc.path, "Evidence gathered so far"),
                  "The incident stays open for an hour: a new alert retries the investigation."])
 
     def _requeue(self, inc_id: str) -> None:
@@ -255,7 +259,7 @@ class Correlator:
         inc = self.store.get_incident(inc_id)
         assert inc
         names = sorted({a.alertname for a in new_alerts})
-        link = self.repo.file_url(inc.path or "")
+        link = self._ref(inc_id, inc.path, "Incident file")
 
         if result.output is None:
             fu = {"at": iso(now), "alerts": names, "related": True, "related_confidence": 0.0,
@@ -265,7 +269,7 @@ class Correlator:
             m.INVESTIGATIONS.labels(result="failed").inc()
             await self._commit(inc_id, f"follow-up {n}")
             await self.slack.post(f"⚠️ [{inc_id}] FOLLOW-UP {n} — investigation failed: {result.error}",
-                                  [f"*New alerts:* {', '.join(names)}", f"<{link}|Incident file>"])
+                                  [f"*New alerts:* {', '.join(names)}", link])
             self._requeue(inc_id)
             return
 
@@ -287,7 +291,7 @@ class Correlator:
                 f"🔁 [{inc_id}] FOLLOW-UP {n} — not related, split into {new_id}",
                 [f"*New alerts:* {', '.join(names)}",
                  f"*Why unrelated* (confidence {out['related_confidence']:.2f}): {out['related_reason']}",
-                 f"{new_id} gets its own investigation. <{link}|{inc_id} file>"])
+                 f"{new_id} gets its own investigation.", link])
             return
 
         self._save_followup(inc, fu, n, now, reset_watch=True)
@@ -298,7 +302,7 @@ class Correlator:
                     f"*Summary:* {out['summary']}", f"*What changed:* {out['what_changed']}"]
         if out.get("root_cause_changed"):
             sections.append(f"*Revised root cause:* {out['revised_root_cause']}")
-        sections += [self._remediation_text(out.get("remediation", [])), f"<{link}|Full incident file>"]
+        sections += [self._remediation_text(out.get("remediation", [])), link]
         await self.slack.post(f"🔁 [{inc_id}] FOLLOW-UP {n}", sections)
         self._requeue(inc_id)
 
@@ -324,18 +328,18 @@ class Correlator:
         await self._commit(inc.id, "closed", closure=self._closure_text(status, firing, duration))
         inc2 = self.store.get_incident(inc.id)
         assert inc2
-        link = self.repo.file_url(inc2.path or "")
+        link = self._ref(inc.id, inc2.path, "Incident file")
         mins = int(duration.total_seconds() // 60)
         if firing:
             await self.slack.post(
                 f"⚠️ [{inc.id}] CLOSED — still firing: {', '.join(firing)}",
                 [f"*{inc2.title or inc.id}* · open {mins} min · watch window over.",
                  "These alerts are still firing: the agent stops watching, *on-call please take a look*.",
-                 f"<{link}|Incident file>"])
+                 link])
         else:
             await self.slack.post(f"✅ [{inc.id}] CLOSED", [
                 f"*{inc2.title or inc.id}* · open {mins} min · all alerts resolved, nothing new for "
-                f"{self.s.watch_minutes} min.", f"<{link}|Incident file>"])
+                f"{self.s.watch_minutes} min.", link])
 
     @staticmethod
     def _closure_text(status: str, firing: list[str], duration: timedelta) -> str:
@@ -357,18 +361,44 @@ class Correlator:
         inc = self.store.get_incident(inc_id)
         assert inc and inc.path
         async with self._repo_lock:  # one writer: index.json is read-modify-write
-            try:
-                index = await self.repo.read_index()
-            except Exception:  # noqa: BLE001
-                log.warning("cannot read index.json; rebuilding with this incident only")
-                index = []
+            index = self._local_index()
+            if self.repo.enabled:
+                try:
+                    index = await self.repo.read_index() or index
+                except Exception:  # noqa: BLE001
+                    log.warning("cannot read index.json from GitHub; using the local copy")
             entry = index_entry(inc, self.store.alerts_for(inc_id))
             index = [e for e in index if e.get("id") != inc_id] + [entry]
             index.sort(key=lambda e: e.get("opened", ""))
             files = {inc.path: await self._markdown(inc, closure),
                      "index.json": json.dumps(index, indent=1) + "\n",
                      "index.md": render_index_md(index, "")}
-            await self.repo.commit(files, f"{inc_id}: {what}")
+            self._write_local(files)  # always: /data/incidents-repo mirrors the incidents repo layout
+            if self.repo.enabled:
+                await self.repo.commit(files, f"{inc_id}: {what}")
+
+    @property
+    def local_repo(self) -> Path:
+        return Path(self.s.data_dir) / "incidents-repo"
+
+    def _local_index(self) -> list[dict[str, Any]]:
+        try:
+            return json.loads((self.local_repo / "index.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return []
+
+    def _write_local(self, files: dict[str, str]) -> None:
+        for rel, text in files.items():
+            dest = self.local_repo / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(redact(text, emails=self.s.redact_emails), encoding="utf-8")
+
+    def _ref(self, inc_id: str, path: str | None, label: str) -> str:
+        """How a Slack message points at the incident file: a GitHub link when the agent commits, otherwise
+        where the file is (copied out with scripts/get-incidents.sh and committed by hand)."""
+        if self.repo.enabled:
+            return f"<{self.repo.file_url(path or '')}|{label}>"
+        return f"{label}: `{path}` (copy with `scripts/get-incidents.sh`, then commit to {self.s.incidents_repo})"
 
     async def _post_opened(self, inc: Incident, alerts: list[Alert], budget_spent: bool) -> None:
         lines = [f"• `{a.alertname}` {a.severity} {a.namespace} since {a.starts_at[:19]}Z" for a in alerts[:15]]
@@ -383,7 +413,7 @@ class Correlator:
 
     async def _post_rca(self, inc: Incident, result: Result) -> None:
         rca = inc.rca or {}
-        link = self.repo.file_url(inc.path or "")
+        link = self._ref(inc.id, inc.path, "Full RCA")
         ev = []
         from .rca import explore_link
         for e in rca.get("evidence", [])[:3]:
@@ -398,7 +428,7 @@ class Correlator:
             self._remediation_text(rca.get("remediation", [])),
             f"*Confidence:* {rca.get('confidence', '')}{model_note}{limited} · watching for "
             f"{self.s.watch_minutes} min",
-            f"<{link}|Full RCA on GitHub>"])
+            link])
 
     @staticmethod
     def _remediation_text(rem: list[dict[str, Any]]) -> str:

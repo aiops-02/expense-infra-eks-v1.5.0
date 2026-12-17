@@ -27,8 +27,9 @@ and, new in v1.5.0, an **AIOps incident agent** (namespace `monitoring`, **read-
   **one incident**, then posts `🔴 [INC-…] OPENED — investigating` to the existing Slack alert channel,
 - it investigates with **Claude Sonnet 5.5 on Amazon Bedrock** using metrics, logs, traces, Kubernetes objects and
   events, Grafana dashboards, CloudWatch ALB metrics, the GitHub repos and **past incidents**,
-- it posts an **RCA** summary to Slack and commits the full Markdown RCA to the incidents repo
-  `aiops-02/expense-incidents`; then it watches for **1 hour** and investigates new alerts as follow-ups,
+- it posts an **RCA** summary to Slack and writes the full Markdown RCA (you copy it with `scripts/get-incidents.sh`
+  and commit it to the incidents repo
+  `aiops-02/expense-incidents` yourself); then it watches for **1 hour** and investigates new alerts as follow-ups,
 - least privilege: Kubernetes get/list/watch only (no Secrets, no exec), Grafana Viewer, CloudWatch/ELB read, Bedrock
   inference on one model, EKS Pod Identity (no keys). Usage, setup and maintenance:
   **[docs/aiops-agent.md](docs/aiops-agent.md)**.
@@ -58,7 +59,7 @@ The logs and traces need **no** new required variable.
 | `enable_alb_access_logs`, `alb_logs_retention_days` *(optional)* | the ALB's own access logs into S3, **on** by default (§ Where the time goes), kept 7 days |
 | `tempo_chart_version`, `tempo_retention_hours` *(optional)* | Tempo chart 3.2.2, traces kept 72 h |
 | `slack_webhook_aiops` *(sensitive, v1.5.0)* | incoming webhook the AIOps agent posts incidents to (the existing alert channel's URL is fine) |
-| `github_incidents_token` *(sensitive, v1.5.0)* | fine-grained token, Contents read/write on `expense-incidents` **only** ([docs/aiops-agent.md §2.4](docs/aiops-agent.md)) |
+| `github_incidents_token` *(optional, sensitive, v1.5.0)* | empty (default): RCAs are committed by hand. Set: the agent commits them itself ([docs/aiops-agent.md §5.8](docs/aiops-agent.md)) |
 | `github_read_token` *(optional, sensitive)*, `aiops_agent_image`, `bedrock_model_id`, `aiops_*` *(optional)* | AIOps agent: read token (repos are public, so optional), image, model, timers, budget ([docs/aiops-agent.md §5.1](docs/aiops-agent.md)) |
 
 The other passwords (MySQL, JWT, exporter, Grafana `admin / ExpenseLab@123`) are **fixed lab values committed
@@ -663,4 +664,5 @@ scripts/          check.sh: static checks of rules, kps values, Alertmanager rou
                   alb-request.sh: one request's ALB times by its X-Amzn-Trace-Id;
                   check-aiops-rbac.sh: proves the agent is read-only (kubectl can-i, IAM simulation);
                   replay-alert.sh: posts a saved alert to the agent
+                  get-incidents.sh: copies the agent's RCA files for you to commit
 ```

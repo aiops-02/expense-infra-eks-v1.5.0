@@ -209,3 +209,18 @@ async def test_restart_recovery_no_duplicate_opened(settings, store, clock):
     await c3.tick()
     assert not any(h.startswith("🔴") for h in slack3.headers())
     assert len(inv3.calls) == 1
+
+
+async def test_without_incidents_token_files_are_local_only(settings, store, clock):
+    inv = FakeInvestigator()
+    slack, repo = FakeSlack(), FakeRepo(enabled=False)
+    c = Correlator(settings, store, inv, slack, repo, clock, inline=True)
+    await _open(c, clock)
+    assert repo.commits == []
+    inc = store.get_incident("INC-20261217-001")
+    local = c.local_repo
+    assert (local / inc.path).read_text(encoding="utf-8").startswith("---\nid: INC-20261217-001")
+    assert "INC-20261217-001" in (local / "index.md").read_text(encoding="utf-8")
+    rca_msg = slack.posts[-1][1]
+    assert any("scripts/get-incidents.sh" in s for s in rca_msg)
+    assert not any("github.com" in s for s in rca_msg)
