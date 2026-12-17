@@ -1,0 +1,40 @@
+# AIOps agent CI: lint, unit tests and an image build check on every push/PR that touches agent/.
+# Nothing is pushed to a registry: the image is built and pushed by hand (README, docs/aiops-agent.md
+# "Build and push the image"). No secrets are used.
+name: agent
+
+on:
+  push:
+    paths: ["agent/**", ".github/workflows/agent.yml"]
+  pull_request:
+    paths: ["agent/**", ".github/workflows/agent.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ".[test]"
+      - run: ruff check src tests
+      - run: pytest -q
+
+  image:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (no push)
+        run: docker build -t expense-aiops-agent:ci agent/
+      - name: Runs as non-root and imports
+        run: |
+          docker run --rm --entrypoint id expense-aiops-agent:ci | grep -q "uid=10001"
+          docker run --rm --read-only --entrypoint python expense-aiops-agent:ci -c "import aiops_agent.main"

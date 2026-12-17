@@ -18,6 +18,8 @@
 #                                              retention, metrics-generator -> Prometheus)
 #                               8. load, drills k6 inspect of load/journey.js per scenario (if k6 is installed),
 #                                              sign-ups in setup(), the drill files
+#                               9. aiops       (v1.5.0) the AIOps agent: manifests parse, RBAC verbs are
+#                                              get/list/watch only, agent unit tests (python >= 3.11)
 #   scripts/check.sh --live   the six route tests and the inhibition test against the config Alertmanager
 #                             really runs (Secret alertmanager-kps-alertmanager-generated), the Loki
 #                             ruler has loaded the expense log rules (one fetch, port-forward to
@@ -30,7 +32,9 @@
 #                             (port-forward to svc/grafana, admin login from Secret grafana-admin, not
 #                             printed), and the backend's debug
 #                             routes are a 404 from nginx through the ALB in any letter case; needs
-#                             kubectl access and DOMAIN (/etc/profile.d/expense.sh on the workstation)
+#                             kubectl access and DOMAIN (/etc/profile.d/expense.sh on the workstation);
+#                             (v1.5.0) the AIOps agent is ready and read-only (scripts/check-aiops-rbac.sh
+#                             --k8s-only; the IAM half needs the laptop's admin credentials)
 #
 # Needs promtool, amtool, lokitool, alloy, yq, jq, helm, curl, k6 (the workstation userdata installs them);
 # kubectl for --live. The inhibition test runs the alertmanager binary that comes with amtool
@@ -77,12 +81,15 @@ done
 
 # ---- The six route tests (README, "Verify the routing"). expected|labels --------
 # "null" in a result means: stop, send nothing more. expense-slack,null = expense only.
-ROUTE_TESTS='expense/expense-alerting/expense-slack,null|alertname=PodCrashLooping namespace=expense team=expense severity=warning
-expense/expense-alerting/expense-critical,null|alertname=BackendDown namespace=expense team=expense severity=critical
-platform|alertname=PodCrashLooping namespace=sandbox-a severity=warning
-platform-incident|alertname=ClusterWideImpact team=platform severity=critical
-platform-incident|alertname=NodeNotReady team=platform severity=critical node=x
-expense/expense-alerting/expense-slack,platform|alertname=KubePersistentVolumeFillingUp team=platform namespace=expense severity=warning'
+# v1.5.0: every alert except Watchdog/InfoInhibitor also reaches aiops-agent (first root route, continue: true).
+ROUTE_TESTS='expense/expense-alerting/expense-slack,aiops-agent,null|alertname=PodCrashLooping namespace=expense team=expense severity=warning
+expense/expense-alerting/expense-critical,aiops-agent,null|alertname=BackendDown namespace=expense team=expense severity=critical
+aiops-agent,platform|alertname=PodCrashLooping namespace=sandbox-a severity=warning
+aiops-agent,platform-incident|alertname=ClusterWideImpact team=platform severity=critical
+aiops-agent,platform-incident|alertname=NodeNotReady team=platform severity=critical node=x
+expense/expense-alerting/expense-slack,aiops-agent,platform|alertname=KubePersistentVolumeFillingUp team=platform namespace=expense severity=warning
+null|alertname=Watchdog severity=none
+aiops-agent,platform|alertname=AIOpsAgentDown team=platform namespace=monitoring severity=warning'
 
 # route_tests <alertmanager config file> <label for the output>
 route_tests() {
@@ -298,6 +305,13 @@ if [ "$MODE" = --live ]; then
     fail "read Secret alertmanager-kps-alertmanager-generated (kubectl access? kps installed?)"
   fi
 
+  section "aiops: the AIOps agent is ready and read-only (v1.5.0)"
+  check "aiops: deployment aiops-agent is available" \
+    kubectl -n monitoring wait --for=condition=Available deployment/aiops-agent --timeout=60s
+  check "aiops: /readyz (SQLite + Bedrock self-test)" bash -c '
+    kubectl -n monitoring exec deploy/aiops-agent -- python -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:8080/readyz\").read().decode())"'
+  check "aiops: RBAC is read-only (scripts/check-aiops-rbac.sh --k8s-only)" scripts/check-aiops-rbac.sh --k8s-only
+
   section "logs: the Loki ruler (tenant fake) has the expense rules"
   # The rules are fetched ONCE, through a port-forward: through the API server's service proxy
   # (kubectl get --raw .../services/loki:3100/proxy/...) each call took tens of seconds and had no
@@ -386,7 +400,8 @@ SAMPLE_RETENTION="168"
 # render <file.tftpl> <out>: what templatefile() does for our variables. Fails on any other
 # ${...}; afterwards undoes Terraform's escapes ($${ -> ${, %%{ -> %{).
 render() {
-  sed -e "s/\${domain}/$SAMPLE_DOMAIN/g" \
+  sed -e '/^%{ if aiops_enabled ~}$/d' -e '/^%{ endif ~}$/d' \
+    -e "s/\${domain}/$SAMPLE_DOMAIN/g" \
     -e "s/\${alert_email_from}/$SAMPLE_FROM/g" \
     -e "s/\${alert_email_platform}/$SAMPLE_PLATFORM/g" \
     -e "s/\${alert_email_expense}/$SAMPLE_EXPENSE/g" \
@@ -844,5 +859,30 @@ check "nodes: node_capacity_type default ON_DEMAND; tfvars example shows both va
     grep -q "^# node_capacity_type = \"ON_DEMAND\"" terraform/terraform.tfvars.example &&
     grep -q "^# node_capacity_type = \"SPOT\"" terraform/terraform.tfvars.example &&
     grep -q "^### Spot" README.md && grep -q "scale statefulset tempo --replicas=0" README.md'
+
+# ---- 9. AIOps agent (v1.5.0, docs/aiops-agent.md) ----------------------------------
+section "9. AIOps agent"
+check "aiops: manifests parse (rbac, networkpolicy, monitoring)" bash -c '
+  for f in k8s/platform/aiops-agent/rbac.yaml k8s/platform/aiops-agent/networkpolicy.yaml k8s/platform/aiops-agent/monitoring.yaml; do
+    yq -e "." "$f" >/dev/null || { echo "$f does not parse"; exit 1; }
+  done'
+# The read-only rule, statically: every verb in the agent's RBAC is get, list or watch, no wildcards.
+check "aiops: RBAC verbs are get/list/watch only, no wildcards, no secrets" bash -c '
+  verbs=$(yq -N "select(.kind == \"ClusterRole\" or .kind == \"Role\") | .rules[].verbs[]" k8s/platform/aiops-agent/rbac.yaml | sort -u | tr "\n" " ")
+  echo "verbs: $verbs"
+  [ -z "$(echo $verbs | tr " " "\n" | grep -vE "^(get|list|watch)$")" ] &&
+    ! yq -N "select(.kind == \"ClusterRole\" or .kind == \"Role\") | .rules[] | (.apiGroups[], .resources[])" k8s/platform/aiops-agent/rbac.yaml | grep -qxE "\*|secrets|pods/exec|pods/attach|pods/portforward|pods/proxy|serviceaccounts/token"'
+check "aiops: Alertmanager receiver and route are in kps values (first route, continue)" bash -c '
+  f=k8s/platform/kps-values.yaml.tftpl
+  grep -q "^      - name: aiops-agent$" $f && grep -q "credentials_file: /etc/alertmanager/secrets/alertmanager-secrets/aiops-webhook-token" $f &&
+  [ "$(yq ".alertmanager.config.route.routes[0].receiver" "$WORK/kps-values.yaml")" = aiops-agent ] &&
+  [ "$(yq ".alertmanager.config.route.routes[0].continue" "$WORK/kps-values.yaml")" = true ]'
+if command -v python3 >/dev/null && python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"; then
+  check "aiops: agent unit tests (pytest, in a throw-away venv)" bash -c '
+    v="$(mktemp -d)" && python3 -m venv "$v" && "$v/bin/pip" -q install "./agent[test]" &&
+    (cd agent && "$v/bin/python" -m pytest -q -p no:cacheprovider && "$v/bin/python" -m ruff check src tests); rc=$?; rm -rf "$v"; exit $rc'
+else
+  echo "SKIP  aiops: agent unit tests (needs python3 >= 3.11; run them where the image is built)"
+fi
 
 summary
