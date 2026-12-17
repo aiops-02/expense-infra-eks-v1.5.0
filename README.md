@@ -1,4 +1,4 @@
-# Expense on EKS: metrics, alert ownership, logs and traces (v1.4.0)
+# Expense on EKS: metrics, alert ownership, logs, traces and an AIOps agent (v1.5.0)
 
 The Expense app on EKS with **one `terraform apply`**: cluster, ALB, workstation, the app with its exporter
 sidecars, kube-prometheus-stack + blackbox, pod-health alerts for every namespace, **alert ownership**
@@ -21,7 +21,19 @@ and, new in v1.4.0, **traces** and **where the time of one request goes**:
 - **database observability**: MySQL slow query log and error log in Loki, connection/lock/buffer-pool metrics,
   the backend's pool metrics, DB alerts with inhibition, 10 trace drills and 19 database drills.
 
-**Repo:** `expense-infra-eks-v1.4.0`, `git clone https://github.com/<org>/expense-infra-eks-v1.4.0.git`
+and, new in v1.5.0, an **AIOps incident agent** (namespace `monitoring`, **read-only**):
+
+- Alertmanager sends every alert to the agent's in-cluster webhook. The agent waits **2 minutes** so related alerts form
+  **one incident**, then posts `🔴 [INC-…] OPENED — investigating` to the existing Slack alert channel,
+- it investigates with **Claude Sonnet 5.5 on Amazon Bedrock** using metrics, logs, traces, Kubernetes objects and
+  events, Grafana dashboards, CloudWatch ALB metrics, the GitHub repos and **past incidents**,
+- it posts an **RCA** summary to Slack and commits the full Markdown RCA to the incidents repo
+  `aiops-02/expense-incidents`; then it watches for **1 hour** and investigates new alerts as follow-ups,
+- least privilege: Kubernetes get/list/watch only (no Secrets, no exec), Grafana Viewer, CloudWatch/ELB read, Bedrock
+  inference on one model, EKS Pod Identity (no keys). Usage, setup and maintenance:
+  **[docs/aiops-agent.md](docs/aiops-agent.md)**.
+
+**Repo:** `expense-infra-eks-v1.5.0`, `git clone https://github.com/aiops-02/expense-infra-eks-v1.5.0.git`
 (set the same URL as `repo_url` in `terraform.tfvars` and the `drills` output prints it).
 Below, `$REPO_URL` stands for that URL.
 
@@ -45,6 +57,9 @@ The logs and traces need **no** new required variable.
 | `loki_retention_hours`, `repo_url` *(optional)* | log retention (168 = 7 days), the clone URL printed by `terraform output drills` |
 | `enable_alb_access_logs`, `alb_logs_retention_days` *(optional)* | the ALB's own access logs into S3, **on** by default (§ Where the time goes), kept 7 days |
 | `tempo_chart_version`, `tempo_retention_hours` *(optional)* | Tempo chart 3.2.2, traces kept 72 h |
+| `slack_webhook_aiops` *(sensitive, v1.5.0)* | incoming webhook the AIOps agent posts incidents to (the existing alert channel's URL is fine) |
+| `github_incidents_token` *(sensitive, v1.5.0)* | fine-grained token, Contents read/write on `expense-incidents` **only** ([docs/aiops-agent.md §2.4](docs/aiops-agent.md)) |
+| `github_read_token` *(optional, sensitive)*, `aiops_agent_image`, `bedrock_model_id`, `aiops_*` *(optional)* | AIOps agent: read token (repos are public, so optional), image, model, timers, budget ([docs/aiops-agent.md §5.1](docs/aiops-agent.md)) |
 
 The other passwords (MySQL, JWT, exporter, Grafana `admin / ExpenseLab@123`) are **fixed lab values committed
 in Git** (`k8s/expense/app/secrets.yaml`, `k8s/platform/grafana-admin.yaml`). Loki reaches S3 through **EKS Pod
@@ -116,6 +131,7 @@ channel:
 alert ──► [expense AlertmanagerConfig]  namespace="expense" (added by the Operator), continue: true
           └─► #expense-alerts (+ e-mail if critical)
       ──► root routes, in order (kps values):
+          0. every alert except Watchdog | InfoInhibitor → aiops-agent (webhook, continue: true)   v1.5.0
           1. Watchdog | InfoInhibitor                    → null
           2. team set and team != platform               → null   (the team's own route delivered it)
           3. NodeNotReady | ClusterWideImpact | KubeAPIDown | KubeAPIErrorBudgetBurn | KubeletDown | CoreDNSDown
@@ -162,12 +178,18 @@ the expense log rules. The exit code is non-zero if anything fails.
 
 | Alert labels | Expected receivers |
 |---|---|
-| `alertname=PodCrashLooping namespace=expense team=expense severity=warning` | `expense/expense-alerting/expense-slack,null` |
-| `alertname=BackendDown namespace=expense team=expense severity=critical` | `expense/expense-alerting/expense-critical,null` |
-| `alertname=PodCrashLooping namespace=sandbox-a severity=warning` | `platform` |
-| `alertname=ClusterWideImpact team=platform severity=critical` | `platform-incident` |
-| `alertname=NodeNotReady team=platform severity=critical node=x` | `platform-incident` |
-| `alertname=KubePersistentVolumeFillingUp team=platform namespace=expense severity=warning` | `expense/expense-alerting/expense-slack,platform` |
+| `alertname=PodCrashLooping namespace=expense team=expense severity=warning` | `expense/expense-alerting/expense-slack,aiops-agent,null` |
+| `alertname=BackendDown namespace=expense team=expense severity=critical` | `expense/expense-alerting/expense-critical,aiops-agent,null` |
+| `alertname=PodCrashLooping namespace=sandbox-a severity=warning` | `aiops-agent,platform` |
+| `alertname=ClusterWideImpact team=platform severity=critical` | `aiops-agent,platform-incident` |
+| `alertname=NodeNotReady team=platform severity=critical node=x` | `aiops-agent,platform-incident` |
+| `alertname=KubePersistentVolumeFillingUp team=platform namespace=expense severity=warning` | `expense/expense-alerting/expense-slack,aiops-agent,platform` |
+| `alertname=Watchdog severity=none` *(v1.5.0)* | `null` |
+| `alertname=AIOpsAgentDown team=platform namespace=monitoring severity=warning` *(v1.5.0)* | `aiops-agent,platform` (the agent ignores its own `AIOps*` alerts) |
+
+v1.5.0: `aiops-agent` is in every result except Watchdog. That route only **adds** a receiver (`continue: true`):
+the Slack and e-mail receivers are exactly those of v1.4.0. With `enable_aiops_agent = false` the results are the
+v1.4.0 ones (drop `aiops-agent,`).
 
 `null` in a result means "stop, send nothing more": `expense-slack,null` = expense only. The expected results come
 from the offline check (`scripts/check.sh`, below), which emulates the Operator's merge (team route first, with
@@ -630,9 +652,15 @@ k8s/expense/      app (MySQL + slow-log sidecar + config, backend, frontend, PDB
 drills/           15 failure drills + drills/logs/ L1-L9 + drills/traces/ T1-T10 + drills/db/ D01-D20 (by hand,
                   kubectl); README.md has the integrated drill matrix
 load/             journey.js: k6 from outside the cluster, per-phase and Server-Timing trends
-docs/             athena-alb.sql: optional Athena table over the ALB access logs + example queries
+agent/            (v1.5.0) the AIOps agent: Python (FastAPI, correlator, Bedrock investigator, read-only tools), tests,
+                  Dockerfile
+k8s/platform/aiops-agent/  (v1.5.0) its RBAC (read-only), Deployment/Service/PVC, NetworkPolicy, ServiceMonitor + alerts
+docs/             aiops-agent.md (v1.5.0: usage, setup, maintenance), aiops-agent-spec.md (its design),
+                  athena-alb.sql: optional Athena table over the ALB access logs + example queries
 monitoring/       rule unit tests, k6 script and generator, pinned versions and verified metric names
 scripts/          check.sh: static checks of rules, kps values, Alertmanager routing and inhibition, Loki/Alloy,
                   LogQL, nginx, dashboards, Tempo (--live: real routing and inhibition, Loki ruler);
-                  alb-request.sh: one request's ALB times by its X-Amzn-Trace-Id
+                  alb-request.sh: one request's ALB times by its X-Amzn-Trace-Id;
+                  check-aiops-rbac.sh: proves the agent is read-only (kubectl can-i, IAM simulation);
+                  replay-alert.sh: posts a saved alert to the agent
 ```

@@ -268,3 +268,24 @@ check that kube-reserved memory is the default's, not sized for 110 pods).
 
 Decision: `node_count` stays **2**. Three nodes (+USD 0.042/h On-Demand) would bring the one-node-loss case to
 ~70 % (4884 / 6960Mi) and silence `KubeMemoryOvercommit`; set `node_count = 3` in terraform.tfvars for that.
+
+## AIOps agent (v1.5.0, checked 2026-12-17)
+
+| Item | Version / fact | Checked how |
+| --- | --- | --- |
+| Agent image | `joindevops/expense-aiops-agent:1.0.0`, base `python:3.13-slim`, UID 10001 | `agent/Dockerfile` |
+| `anthropic[bedrock]` | **2.22.0** (exact pin). 2.x sends API version `2026-10-21`, which Claude in Amazon Bedrock accepts for Claude 4.7 and later, Sonnet 5.5 included | installed; `AnthropicBedrockMantle` / `AsyncAnthropicBedrockMantle`, `BetaRefusalFallbackMiddleware`, `BetaFallbackState` exist; a local fake `bedrock-mantle` endpoint received a SigV4-signed request with `anthropic-version: 2026-10-21`, `thinking: {type: adaptive}`, `output_config.effort`, strict tools, and the JSON-schema `output_config.format` on the final call |
+| Bedrock model | `anthropic.claude-sonnet-5-5` (Claude in Amazon Bedrock, endpoint `https://bedrock-mantle.us-east-1.api.aws/anthropic`); refusal fallback optional (`anthropic.claude-sonnet-5`) | Claude docs "Claude in Amazon Bedrock" |
+| Global endpoint | **Not documented** for `bedrock-mantle` (the docs list "Global: dynamic routing" for Sonnet 5.5 but give no URL, prefix or header). The agent uses the documented regional URL; `bedrock_base_url` overrides it | Claude docs, 2026-12-17 |
+| IAM for inference | action `bedrock-mantle:CreateInference` (access level Write), resource type **`project`** `arn:${Partition}:bedrock-mantle:${Region}:${Account}:project/${ResourceId}`, condition keys `aws:ResourceTag/${TagKey}`, **`bedrock-mantle:Model`**, `bedrock-mantle:ServiceTier`. `bedrock-mantle:CallWithBearerToken` is a separate permission for API keys: **not granted**. The Claude docs' wording "only on the allowed model ARNs" does not match the reference (there is no model resource type); the policy uses the `bedrock-mantle:Model` condition instead | AWS Service Authorization Reference, "Amazon Bedrock Powered by AWS Mantle" (`list_bedrock-mantle.html`) |
+| Bedrock features used | prompt caching (explicit `cache_control` on the last tool and the system prompt), thinking, structured outputs: listed as supported on Claude in Amazon Bedrock. Server-side `fallbacks`: **not** supported (client-side middleware instead) | Claude docs "Claude in Amazon Bedrock", Feature support |
+| Sonnet 5.5 model access | not on Bedrock's open list ("check Amazon Bedrock model access in the AWS console") | Claude docs, Access |
+| FastAPI / uvicorn | 0.168.2 / 0.58.0 | pip, 2026-12-17 |
+| httpx | 0.29.0 (agent's own calls; the Anthropic SDK uses its own `httpx2`) | pip |
+| boto3 | 1.45.2 (CloudWatch, ELBv2; Pod Identity through the default credential chain) | pip |
+| prometheus-client / pydantic-settings / jsonschema | 0.27.0 / 2.16.4 / 4.25.1 | pip |
+| Kubernetes access | plain REST over httpx with the ServiceAccount token (no `kubernetes` client library) | `tools/kubernetes.py` |
+| Slack | incoming webhook, plain HTTPS POST (no `slack_sdk`) | `sinks/slack.py` |
+| Terraform providers | `grafana/grafana` 5.3.0 (`~> 5.3`), `hashicorp/random` 3.9.1 (`~> 3.9`) | registry.terraform.io, `terraform init` |
+| VPC CNI | add-on configuration `enableNetworkPolicy = "true"` | EKS vpc-cni add-on configuration schema |
+| Agent metrics | `aiops_alerts_received_total{status}`, `aiops_incidents_total{state}`, `aiops_active_incidents`, `aiops_investigation_duration_seconds`, `aiops_investigations_total{result}`, `aiops_tool_calls_total{tool,result}`, `aiops_bedrock_tokens_total{model,type}`, `aiops_bedrock_refusals_total{category}`, `aiops_slack_errors_total`, `aiops_github_errors_total`, `aiops_daily_budget_exhausted`, `aiops_bedrock_ready` | `agent/src/aiops_agent/metrics.py` |
