@@ -1,0 +1,20 @@
+# Drill 11: one CPU's worth of work under a 100m (0.1 CPU) limit -> throttled almost all the time.
+# Expect: ContainerCPUThrottled in #expense-alerts after ~2-3 min (2m rate window + for: 1m; expected, confirm live).
+# Look:   kubectl -n expense top pod drill-11-cpu-throttled   (CPU stays at ~100m: the limit)
+#         Grafana Platform / Pod health, "CPU throttled %"
+# Undo:   kubectl delete -f drills/11-cpu-throttled.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill-11-cpu-throttled
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-11-cpu-throttled }
+spec:
+  containers:
+    - name: app
+      image: polinux/stress
+      command: ["stress"]
+      args: ["--cpu", "1"]
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { cpu: 100m, memory: 32Mi }

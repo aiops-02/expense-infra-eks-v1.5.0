@@ -1,0 +1,58 @@
+# The three monitoring UIs behind the Terraform-owned ALB.
+# Applied by Terraform (k8s-platform.tf), after kps.
+#
+# targetGroupName: the fixed Terraform names (expense-<route>); the ARNs change on
+# every new stack, the names never do. The ALB listener rules allow these
+# hostnames from admin_cidrs only. No networking: block: Terraform owns the SG rules.
+#
+# The target group receives podIP:containerPort, so the pod port must equal the
+# Terraform route port: Grafana 3000, Prometheus 9090, Alertmanager 9093.
+# Service names/ports from kube-prometheus-stack 94.5.0 (monitoring/versions.md).
+
+# grafana.<your domain> -> Service grafana port 80 -> container 3000
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: grafana
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: monitoring
+spec:
+  serviceRef:
+    name: grafana
+    port: 80
+  targetGroupName: expense-grafana
+  targetType: ip
+---
+# prometheus.<your domain> -> Service kps-prometheus port 9090
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: monitoring
+spec:
+  serviceRef:
+    name: kps-prometheus
+    port: 9090
+  targetGroupName: expense-prometheus
+  targetType: ip
+---
+# alertmanager.<your domain> -> Service kps-alertmanager port 9093
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: alertmanager
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: alertmanager
+    app.kubernetes.io/part-of: monitoring
+spec:
+  serviceRef:
+    name: kps-alertmanager
+    port: 9093
+  targetGroupName: expense-alertmanager
+  targetType: ip

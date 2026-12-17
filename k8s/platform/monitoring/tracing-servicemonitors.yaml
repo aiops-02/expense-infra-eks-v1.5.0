@@ -1,0 +1,37 @@
+# ServiceMonitor of the tracing pipeline: Prometheus scrapes Tempo like any other app.
+# Applied by Terraform (tracing.tf). Owned by the platform team.
+#
+# Alloy is already scraped (logging-servicemonitors.yaml, job alloy): its otelcol_* span counters
+# come with that same target, nothing to add for it.
+# Namespace monitoring: excluded from the namespace enforcement (kps values), like the platform's
+# other monitors. Label release: kps or Prometheus silently ignores it.
+# job label = the Service name: tempo. Status -> Targets: serviceMonitor/monitoring/tempo/0.
+# Service names, labels and ports: from `helm template` of the pinned chart (monitoring/versions.md).
+
+# Tempo (single binary, community chart): Service tempo, port tempo-prom-metrics (3200).
+# The chart also creates tempo-headless (same pod, labelled prometheus.io/service-monitor: "false"):
+# excluded, so the pod is scraped once.
+# Besides tempo_* this target also has the metrics-generator's remote-write counters
+# (prometheus_remote_storage_*{job="tempo"}): the Tracing pipeline dashboard uses them.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: tempo
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: tempo
+    app.kubernetes.io/part-of: monitoring
+    release: kps # without it Prometheus silently ignores this object
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tempo
+      app.kubernetes.io/instance: tempo
+    matchExpressions:
+      - { key: prometheus.io/service-monitor, operator: NotIn, values: ["false"] }
+  namespaceSelector:
+    matchNames: [monitoring]
+  endpoints:
+    - port: tempo-prom-metrics # Service port NAME, not number
+      path: /metrics
+      interval: 15s

@@ -1,0 +1,18 @@
+# Grafana's admin login: admin / ExpenseLab@123 (terraform output grafana_login).
+# Lab value, committed on purpose. Real secrets (Slack, Gmail) are in terraform.tfvars.
+# Read by kps values grafana.admin.existingSecret (keys admin-user, admin-password).
+# Grafana stores the password at FIRST start only, in its database, which now lives on a PVC
+# (kps values grafana.persistence). A new value here is NOT picked up by a running lab: README
+# "Grafana password" resets it (or it applies after the next destroy/apply).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana-admin
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: monitoring
+type: Opaque
+stringData:
+  admin-user: admin
+  admin-password: ExpenseLab@123

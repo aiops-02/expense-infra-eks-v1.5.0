@@ -1,0 +1,35 @@
+# Drill L4: one noisy stream hits Loki's per-stream limit.
+# A pod writes ~2.5 MB/s into ONE stream (one container). Loki allows 1 MB/s per stream
+# (per_stream_rate_limit, burst 2 MB: k8s/platform/loki-values.yaml.tftpl) and answers the rest
+# with HTTP 429. Alloy retries the refused lines, then drops them. Other streams keep flowing.
+# Expect: LokiRejectingLogs (reason per_stream_rate_limit) in #platform-alerts after 3-4 min
+#         (the platform owns the limits). If it runs longer than ~10 min, AlloyCannotSendLogs
+#         (reason rate_limited) may follow on that pod's node.
+# Look:   Grafana Platform / Logging pipeline: Loki ingest -> "Discarded/s by reason";
+#         Alloy -> "Send failures" (HTTP 429, retries) on the pod's node
+#         Grafana Expense / Logs -> "Noisiest streams" (drill-l4-noisy on top)
+#         Explore: {namespace="expense", container="backend"} still shows new lines
+# Undo:   kubectl delete -f drills/logs/L4-noisy-stream.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill-l4-noisy
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-l4-noisy }
+spec:
+  containers:
+    - name: noisy
+      image: busybox:1.36
+      # 12000 lines of ~210 bytes every second = ~2.5 MB/s of stdout.
+      command:
+        - sh
+        - -c
+        - |
+          LINE="drill-l4 noisy line: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          while true; do
+            yes "$LINE" | head -n 12000
+            sleep 1
+          done
+      resources:
+        requests: { cpu: 50m, memory: 16Mi }
+        limits: { cpu: 200m, memory: 32Mi }

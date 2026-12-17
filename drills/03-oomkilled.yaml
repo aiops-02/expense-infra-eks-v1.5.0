@@ -1,0 +1,19 @@
+# Drill 03: a process that wants 150M under a 64Mi limit -> the kernel kills it (OOMKilled).
+# Expect: PodOOMKilled in #expense-alerts after ~1 min, then PodCrashLooping after ~3 min.
+# Look:   kubectl -n expense describe pod drill-03-oomkilled   (Last State: Terminated, Reason: OOMKilled)
+# Undo:   kubectl delete -f drills/03-oomkilled.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill-03-oomkilled
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-03-oomkilled }
+spec:
+  containers:
+    - name: app
+      image: polinux/stress
+      command: ["stress"]
+      args: ["--vm", "1", "--vm-bytes", "150M", "--vm-hang", "0"]
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { memory: 64Mi }

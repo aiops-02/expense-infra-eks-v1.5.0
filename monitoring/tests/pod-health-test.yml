@@ -1,0 +1,374 @@
+# promtool unit tests for the PrometheusRule pod-health (k8s/platform/rules/pod-health.yaml).
+#
+# Extract the spec first (README, "Tests"), from the repo root:
+#   mkdir -p monitoring/tests/rendered
+#   yq '.spec' k8s/platform/rules/pod-health.yaml > monitoring/tests/rendered/pod-health.yaml
+#   promtool check rules monitoring/tests/rendered/pod-health.yaml
+#   promtool test rules monitoring/tests/pod-health-test.yml
+#
+# What is checked: every alert fires on its input and carries namespace, team (from the
+# namespace label) and node (pod-level alerts); negative cases: PodNotReady ignores a
+# Succeeded pod, DeploymentReplicasMismatch is quiet when spec = available, and a namespace
+# without the label `team` gives alerts WITHOUT team (-> platform).
+# ALERTS{...} expressions compare the full set of firing alerts, so an extra or a missing
+# alert fails the test.
+rule_files:
+  - rendered/pod-health.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ------------------------------------------------- every pod_health alert, namespace expense
+  - interval: 1m
+    input_series:
+      # Ownership (kube-state-metrics with metricLabelsAllowlist namespaces=[team])
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="expense", label_team="expense"}'
+        values: '1x30'
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="monitoring", label_team="platform"}'
+        values: '1x30'
+      - series: 'kube_namespace_status_phase{job="kube-state-metrics", namespace="expense", phase="Active"}'
+        values: '1x30'
+      - series: 'kube_namespace_status_phase{job="kube-state-metrics", namespace="monitoring", phase="Active"}'
+        values: '1x30'
+      # Where each pod runs
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="crash-1", node="node-a", uid="u1"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="pull-1", node="node-a", uid="u2"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="cfg-1", node="node-a", uid="u3"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="oom-1", node="node-b", uid="u4"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="restart-1", node="node-b", uid="u5"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="notready-1", node="node-b", uid="u6"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="done-1", node="node-b", uid="u7"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="mem-1", node="node-a", uid="u8"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="cpu-1", node="node-a", uid="u9"}'
+        values: '1x30'
+      # A pending pod has no node yet: kube_pod_info has node="" (= no node label)
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="pending-1", uid="u10"}'
+        values: '1x30'
+
+      # PodCrashLooping, PodImagePullFailing, PodContainerConfigError
+      - series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics", namespace="expense", pod="crash-1", container="app", reason="CrashLoopBackOff"}'
+        values: '1x30'
+      - series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics", namespace="expense", pod="pull-1", container="app", reason="ImagePullBackOff"}'
+        values: '1x30'
+      - series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics", namespace="expense", pod="cfg-1", container="app", reason="CreateContainerConfigError"}'
+        values: '1x30'
+      # PodOOMKilled: last reason OOMKilled + one restart at minute 6
+      - series: 'kube_pod_container_status_last_terminated_reason{job="kube-state-metrics", namespace="expense", pod="oom-1", container="app", reason="OOMKilled"}'
+        values: '1x30'
+      - series: 'kube_pod_container_status_restarts_total{job="kube-state-metrics", namespace="expense", pod="oom-1", container="app"}'
+        values: '0x5 1x25'
+      # PodRestartingOften: one restart a minute
+      - series: 'kube_pod_container_status_restarts_total{job="kube-state-metrics", namespace="expense", pod="restart-1", container="app"}'
+        values: '0+1x30'
+      # PodNotReady: notready-1 runs and is not ready; done-1 is not ready because it finished (Succeeded): no alert
+      - series: 'kube_pod_status_ready{job="kube-state-metrics", namespace="expense", pod="notready-1", condition="false"}'
+        values: '1x30'
+      - series: 'kube_pod_status_phase{job="kube-state-metrics", namespace="expense", pod="notready-1", phase="Running"}'
+        values: '1x30'
+      - series: 'kube_pod_status_ready{job="kube-state-metrics", namespace="expense", pod="done-1", condition="false"}'
+        values: '1x30'
+      - series: 'kube_pod_status_phase{job="kube-state-metrics", namespace="expense", pod="done-1", phase="Succeeded"}'
+        values: '1x30'
+      # PodUnschedulable
+      - series: 'kube_pod_status_unschedulable{job="kube-state-metrics", namespace="expense", pod="pending-1"}'
+        values: '1x30'
+      # ContainerMemoryNearLimit: 95 of 100 bytes
+      - series: 'container_memory_working_set_bytes{job="kubelet", namespace="expense", pod="mem-1", container="app"}'
+        values: '95x30'
+      - series: 'kube_pod_container_resource_limits{job="kube-state-metrics", namespace="expense", pod="mem-1", container="app", resource="memory", unit="byte"}'
+        values: '100x30'
+      # ContainerCPUThrottled: 60 of 100 periods throttled
+      - series: 'container_cpu_cfs_throttled_periods_total{job="kubelet", namespace="expense", pod="cpu-1", container="app"}'
+        values: '0+60x30'
+      - series: 'container_cpu_cfs_periods_total{job="kubelet", namespace="expense", pod="cpu-1", container="app"}'
+        values: '0+100x30'
+      # Deployments: web 2 wanted / 1 available (mismatch); ok 2 / 2 (quiet); zero 0 / 0 (scaled to zero, no mismatch)
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics", namespace="expense", deployment="web"}'
+        values: '2x30'
+      - series: 'kube_deployment_status_replicas_available{job="kube-state-metrics", namespace="expense", deployment="web"}'
+        values: '1x30'
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics", namespace="expense", deployment="ok"}'
+        values: '2x30'
+      - series: 'kube_deployment_status_replicas_available{job="kube-state-metrics", namespace="expense", deployment="ok"}'
+        values: '2x30'
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics", namespace="expense", deployment="zero"}'
+        values: '0x30'
+      - series: 'kube_deployment_status_replicas_available{job="kube-state-metrics", namespace="expense", deployment="zero"}'
+        values: '0x30'
+      # StatefulSets: db 1 wanted / 0 ready (mismatch); db0 scaled to 0
+      - series: 'kube_statefulset_replicas{job="kube-state-metrics", namespace="expense", statefulset="db"}'
+        values: '1x30'
+      - series: 'kube_statefulset_status_replicas_ready{job="kube-state-metrics", namespace="expense", statefulset="db"}'
+        values: '0x30'
+      - series: 'kube_statefulset_replicas{job="kube-state-metrics", namespace="expense", statefulset="db0"}'
+        values: '0x30'
+      - series: 'kube_statefulset_status_replicas_ready{job="kube-state-metrics", namespace="expense", statefulset="db0"}'
+        values: '0x30'
+      # JobFailed, PVCPending
+      - series: 'kube_job_status_failed{job="kube-state-metrics", namespace="expense", job_name="migrate"}'
+        values: '1x30'
+      - series: 'kube_persistentvolumeclaim_status_phase{job="kube-state-metrics", namespace="expense", persistentvolumeclaim="data", phase="Pending"}'
+        values: '1x30'
+
+    promql_expr_test:
+      - expr: namespace:team:info
+        eval_time: 10m
+        exp_samples:
+          - labels: 'namespace:team:info{namespace="expense", team="expense"}'
+            value: 1
+          - labels: 'namespace:team:info{namespace="monitoring", team="platform"}'
+            value: 1
+      - expr: ALERTS{alertname="PodCrashLooping", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodCrashLooping", alertstate="firing", severity="warning", namespace="expense", pod="crash-1", container="app", team="expense", node="node-a"}'
+            value: 1
+      - expr: ALERTS{alertname="PodImagePullFailing", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodImagePullFailing", alertstate="firing", severity="warning", namespace="expense", pod="pull-1", container="app", team="expense", node="node-a"}'
+            value: 1
+      - expr: ALERTS{alertname="PodContainerConfigError", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodContainerConfigError", alertstate="firing", severity="warning", namespace="expense", pod="cfg-1", container="app", team="expense", node="node-a"}'
+            value: 1
+      - expr: ALERTS{alertname="PodOOMKilled", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodOOMKilled", alertstate="firing", severity="warning", namespace="expense", pod="oom-1", container="app", team="expense", node="node-b"}'
+            value: 1
+      - expr: ALERTS{alertname="PodRestartingOften", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodRestartingOften", alertstate="firing", severity="warning", namespace="expense", pod="restart-1", container="app", team="expense", node="node-b"}'
+            value: 1
+      # Only notready-1: done-1 is Succeeded.
+      - expr: ALERTS{alertname="PodNotReady", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodNotReady", alertstate="firing", severity="warning", namespace="expense", pod="notready-1", team="expense", node="node-b"}'
+            value: 1
+      - expr: ALERTS{alertname="PodUnschedulable", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodUnschedulable", alertstate="firing", severity="warning", namespace="expense", pod="pending-1", team="expense"}'
+            value: 1
+      - expr: ALERTS{alertname="ContainerMemoryNearLimit", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="ContainerMemoryNearLimit", alertstate="firing", severity="warning", namespace="expense", pod="mem-1", container="app", team="expense", node="node-a"}'
+            value: 1
+      - expr: ALERTS{alertname="ContainerCPUThrottled", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="ContainerCPUThrottled", alertstate="firing", severity="warning", namespace="expense", pod="cpu-1", container="app", team="expense", node="node-a"}'
+            value: 1
+      # Only web: ok has spec = available, zero has 0 = 0.
+      - expr: ALERTS{alertname="DeploymentReplicasMismatch", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DeploymentReplicasMismatch", alertstate="firing", severity="warning", namespace="expense", deployment="web", team="expense"}'
+            value: 1
+      - expr: ALERTS{alertname="DeploymentScaledToZero", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DeploymentScaledToZero", alertstate="firing", severity="warning", namespace="expense", deployment="zero", team="expense"}'
+            value: 1
+      - expr: ALERTS{alertname="StatefulSetReplicasMismatch", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="StatefulSetReplicasMismatch", alertstate="firing", severity="warning", namespace="expense", statefulset="db", team="expense"}'
+            value: 1
+      - expr: ALERTS{alertname="StatefulSetScaledToZero", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="StatefulSetScaledToZero", alertstate="firing", severity="warning", namespace="expense", statefulset="db0", team="expense"}'
+            value: 1
+      - expr: ALERTS{alertname="JobFailed", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="JobFailed", alertstate="firing", severity="warning", namespace="expense", job_name="migrate", team="expense"}'
+            value: 1
+      - expr: ALERTS{alertname="PVCPending", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PVCPending", alertstate="firing", severity="warning", namespace="expense", persistentvolumeclaim="data", team="expense"}'
+            value: 1
+      # Owned namespaces: no NamespaceWithoutOwner.
+      - expr: ALERTS{alertname="NamespaceWithoutOwner"}
+        eval_time: 10m
+        exp_samples: []
+
+    alert_rule_test:
+      # for: 1m -> pending at 0m, firing from 1m. Full text once, as Slack shows it.
+      - eval_time: 0m
+        alertname: PodCrashLooping
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: PodCrashLooping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: expense
+              pod: crash-1
+              container: app
+              team: expense
+              node: node-a
+            exp_annotations:
+              summary: "expense/crash-1 container app is crash-looping"
+              description: "Container app keeps exiting and Kubernetes restarts it with a growing back-off (CrashLoopBackOff). Its last output says why: `kubectl -n expense logs crash-1 -c app --previous`"
+      - eval_time: 10m
+        alertname: ContainerMemoryNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: expense
+              pod: mem-1
+              container: app
+              team: expense
+              node: node-a
+            exp_annotations:
+              summary: "expense/mem-1 container app uses 95% of its memory limit"
+              description: "Working set of app has been above 90 % of its memory limit for a minute. An OOMKill is likely next: `kubectl -n expense top pod mem-1 --containers`"
+
+  # ------------------------------------------------- a namespace WITHOUT the label team
+  - interval: 1m
+    input_series:
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="expense", label_team="expense"}'
+        values: '1x30'
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="sandbox-a"}'
+        values: '1x30'
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="kube-system", label_team="platform"}'
+        values: '1x30'
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="default"}'
+        values: '1x30'
+      - series: 'kube_namespace_status_phase{job="kube-state-metrics", namespace="expense", phase="Active"}'
+        values: '1x30'
+      - series: 'kube_namespace_status_phase{job="kube-state-metrics", namespace="sandbox-a", phase="Active"}'
+        values: '1x30'
+      - series: 'kube_namespace_status_phase{job="kube-state-metrics", namespace="kube-system", phase="Active"}'
+        values: '1x30'
+      - series: 'kube_namespace_status_phase{job="kube-state-metrics", namespace="default", phase="Active"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="sandbox-a", pod="crash-a", node="node-a", uid="ua"}'
+        values: '1x30'
+      - series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics", namespace="sandbox-a", pod="crash-a", container="app", reason="CrashLoopBackOff"}'
+        values: '1x30'
+    promql_expr_test:
+      # sandbox-a: no team label at all (not team="").
+      - expr: namespace:team:info{namespace="sandbox-a"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'namespace:team:info{namespace="sandbox-a"}'
+            value: 1
+      - expr: ALERTS{alertname="PodCrashLooping", alertstate="firing"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="PodCrashLooping", alertstate="firing", severity="warning", namespace="sandbox-a", pod="crash-a", container="app", node="node-a"}'
+            value: 1
+      # Only sandbox-a: expense and kube-system have an owner, default is excluded.
+      - expr: ALERTS{alertname="NamespaceWithoutOwner", alertstate="firing"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="NamespaceWithoutOwner", alertstate="firing", severity="warning", namespace="sandbox-a", team="platform"}'
+            value: 1
+
+  # ------------------------------------------------- 3 namespaces at once -> ClusterWideImpact
+  - interval: 1m
+    input_series:
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="expense", label_team="expense"}'
+        values: '1x30'
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="sandbox-a"}'
+        values: '1x30'
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="sandbox-b"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="expense", pod="crash-e", node="node-a", uid="ue"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="sandbox-a", pod="crash-a", node="node-a", uid="ua"}'
+        values: '1x30'
+      - series: 'kube_pod_info{job="kube-state-metrics", namespace="sandbox-b", pod="crash-b", node="node-b", uid="ub"}'
+        values: '1x30'
+      # expense from minute 0; the two sandboxes from minute 5
+      - series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics", namespace="expense", pod="crash-e", container="app", reason="CrashLoopBackOff"}'
+        values: '1x30'
+      - series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics", namespace="sandbox-a", pod="crash-a", container="app", reason="CrashLoopBackOff"}'
+        values: '_x4 1x26'
+      - series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics", namespace="sandbox-b", pod="crash-b", container="app", reason="CrashLoopBackOff"}'
+        values: '_x4 1x26'
+    alert_rule_test:
+      # One namespace only: no incident.
+      - eval_time: 4m
+        alertname: ClusterWideImpact
+        exp_alerts: []
+      # Crash loops firing in 3 namespaces from 6m; ClusterWideImpact pending, then firing after for: 1m.
+      - eval_time: 9m
+        alertname: ClusterWideImpact
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+            exp_annotations:
+              summary: "Pod failures in 3 namespaces at once: likely a shared cause (node, registry, DNS, quota)"
+              description: "Pod-health alerts fire in 3 namespaces at the same time. Each team sees its own; look for the common cause: `kubectl get pods -A -o wide | grep -v -E 'Running|Completed'`"
+
+  # ------------------------------------------------- a node stops reporting Ready
+  - interval: 1m
+    input_series:
+      - series: 'kube_node_status_condition{job="kube-state-metrics", node="node-a", condition="Ready", status="true"}'
+        values: '1x2 0x10'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", node="node-b", condition="Ready", status="true"}'
+        values: '1x12'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NodeNotReady
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: NodeNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              node: node-a
+            exp_annotations:
+              summary: "Node node-a is not Ready"
+              description: "The kubelet on node-a stopped reporting Ready: its pods are being moved away. What the node says: `kubectl describe node node-a`; what ran on it: `kubectl get pods -A -o wide --field-selector spec.nodeName=node-a`"
+
+  # ------------------------------------------------- drill D16: mysql's disk fills up (90 %), owner = expense
+  # kps's KubePersistentVolumeFillingUp would wait an hour; PVCAlmostFull goes to the namespace's team.
+  - interval: 1m
+    input_series:
+      - series: 'kube_namespace_labels{job="kube-state-metrics", namespace="expense", label_team="expense"}'
+        values: '1x12'
+      - series: 'kubelet_volume_stats_capacity_bytes{job="kubelet", namespace="expense", persistentvolumeclaim="data-mysql-0", node="node-a"}'
+        values: '5368709120x12'
+      - series: 'kubelet_volume_stats_used_bytes{job="kubelet", namespace="expense", persistentvolumeclaim="data-mysql-0", node="node-a"}'
+        values: '1073741824 1073741824 4831838208x10'
+      # 50 % full: quiet
+      - series: 'kubelet_volume_stats_capacity_bytes{job="kubelet", namespace="monitoring", persistentvolumeclaim="storage-loki-0", node="node-b"}'
+        values: '10737418240x12'
+      - series: 'kubelet_volume_stats_used_bytes{job="kubelet", namespace="monitoring", persistentvolumeclaim="storage-loki-0", node="node-b"}'
+        values: '5368709120x12'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PVCAlmostFull
+        exp_alerts: [] # 90 % from minute 2: pending (for: 1m, class value), firing from 3m
+      - eval_time: 6m
+        alertname: PVCAlmostFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: expense
+              namespace: expense
+              persistentvolumeclaim: data-mysql-0
+            exp_annotations:
+              summary: "PVC expense/data-mysql-0 is 90% full"
+              description: "The volume of data-mysql-0 is over 85 % full; at 100 % the app (MySQL: every write) fails. What uses the space: `kubectl -n expense exec <pod> -- df -h` and `du -sh` in the mount. Grow it (gp3 allows expansion: edit the PVC's storage request) or delete data."

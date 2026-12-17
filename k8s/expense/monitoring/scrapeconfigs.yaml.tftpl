@@ -1,0 +1,85 @@
+# The blackbox probe jobs: the one HAND-WRITTEN scrape config of the stack.
+# Applied by Terraform (k8s-expense.tf, templatefile: domain from terraform.tfvars).
+# Owned by the expense team: namespace expense, so every probe series gets
+# namespace="expense" (enforced namespace label) and ProbeFailed reaches #expense-alerts.
+#
+# A ScrapeConfig (Prometheus Operator, monitoring.coreos.com/v1alpha1 in
+# kube-prometheus-stack 94.5.0) is a scrape job written as YAML. Prometheus ->
+# Status -> Configuration shows it as job scrapeConfig/expense/blackbox-public,
+# next to the generated serviceMonitor/... jobs: compare the relabelings.
+#
+# - label release: kps: Prometheus selects ScrapeConfigs with it
+#   (kps values: scrapeConfigSelectorNilUsesHelmValues: true).
+# - jobName: the job label stays blackbox-public / blackbox-internal (dashboards
+#   and rules filter on it).
+# - Each target carries labels module (how to probe) and probe (what it is).
+#
+# Relabel order, the same for every blackbox job:
+#   1. __address__    -> __param_target  (what to probe: becomes ?target=...)
+#   2. module label   -> __param_module  (how to probe: becomes &module=...)
+#   3. __param_target -> instance        (readable instance label)
+#   4. __address__ = the prober          (who Prometheus actually scrapes; must be last,
+#                                         or steps 1 and 3 would copy the prober address)
+# Prober: the blackbox exporter Service, blackbox-exporter.monitoring.svc:9115.
+# Modules: k8s/platform/blackbox-values.yaml (the exporter itself is the platform's).
+
+# From outside: through DNS, TLS and the ALB, like a user.
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: blackbox-public
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: blackbox-public
+    app.kubernetes.io/part-of: expense
+    release: kps
+spec:
+  jobName: blackbox-public
+  metricsPath: /probe
+  scrapeInterval: 30s
+  staticConfigs:
+    - targets: ["https://expense.${domain}/"]
+      labels: {module: https_2xx, probe: alb}
+    - targets: ["https://expense.${domain}/api/health/ready"]
+      labels: {module: https_2xx, probe: app_ready}
+    - targets: ["http://expense.${domain}/"]
+      labels: {module: http_redirects_to_https, probe: alb_redirect}
+  relabelings:
+    - sourceLabels: [__address__]
+      targetLabel: __param_target
+    - sourceLabels: [module]
+      targetLabel: __param_module
+    - sourceLabels: [__param_target]
+      targetLabel: instance
+    - targetLabel: __address__
+      replacement: blackbox-exporter.monitoring.svc:9115
+---
+# From inside the cluster: the Services directly, no ALB. If public fails and
+# internal works, the problem is in front of the pods (DNS, ALB, target group).
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: blackbox-internal
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: blackbox-internal
+    app.kubernetes.io/part-of: expense
+    release: kps
+spec:
+  jobName: blackbox-internal
+  metricsPath: /probe
+  scrapeInterval: 30s
+  staticConfigs:
+    - targets: ["http://backend.expense.svc:8080/api/health/ready"]
+      labels: {module: http_2xx_internal, probe: backend_svc}
+    - targets: ["mysql.expense.svc:3306"]
+      labels: {module: tcp_connect, probe: mysql_tcp}
+  relabelings:
+    - sourceLabels: [__address__]
+      targetLabel: __param_target
+    - sourceLabels: [module]
+      targetLabel: __param_module
+    - sourceLabels: [__param_target]
+      targetLabel: instance
+    - targetLabel: __address__
+      replacement: blackbox-exporter.monitoring.svc:9115

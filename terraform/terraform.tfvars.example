@@ -1,0 +1,24 @@
+# Local values for this stack. git-ignored (see .gitignore).
+
+aws_region          = "us-east-1"
+domain_name         = "daws90s.shop"
+admin_principal_arn = "your_iam_admin_role"
+# admin_cidrs: left out = this machine's public IP /32 (detected on every plan)
+
+# Nodes: On-Demand by default. Spot is about 60 % cheaper per node but can be reclaimed mid-class
+# (README "Spot"). Uncomment one:
+# node_capacity_type = "ON_DEMAND"
+# node_capacity_type = "SPOT"
+
+# Workstation expense-ws (v1.2)
+
+# ---- Alerting (v1.3). Real secrets: this file is git-ignored, never commit it.
+# Empty values stop `terraform plan` with a clear error until you fill them in.
+# One Slack channel only? Put the same webhook in both.
+slack_webhook_expense  = "expense_slack_url" # aiops-alerts
+slack_webhook_platform = "platform_slack_url" # platform-alerts
+smtp_password          = "app_password"                                                                  # Gmail app password of alert_email_from (16 letters, no spaces)
+
+alert_email_from     = "from_email"           # the Gmail account of the app password (also the SMTP login)
+alert_email_expense  = "to_email" # critical expense alerts
+alert_email_platform = "to_email"      # critical platform alerts and [INCIDENT]

@@ -1,0 +1,91 @@
+# Grafana Tempo values (community chart `tempo`, single binary, release tempo, namespace monitoring).
+# Owned by the platform team. Applied by Terraform: helm_release.tempo = templatefile(this file)
+# (terraform/tracing.tf). Chart version: var.tempo_chart_version. Every key below was checked against
+# the pinned chart's values.yaml and templates (monitoring/versions.md).
+#
+# Template variables: bucket (S3 bucket, tracing.tf), region (aws_region), retention (tempo_retention_hours).
+# Any other dollar-brace in this file must be written with a double dollar (Terraform templatefile).
+#
+#   apps (OTLP) -> Alloy on the node -> Tempo distributor :4317 -> WAL on the PVC -> blocks in S3 (72 h)
+#   Grafana (Tempo datasource) -> Tempo :3200 (query API)
+#   Tempo metrics-generator -> remote write -> kps Prometheus (span metrics, service graph, with exemplars)
+
+# Service account `tempo`: the EKS Pod Identity association monitoring/tempo (tracing.tf) gives
+# its pods the S3 role. No access keys anywhere.
+serviceAccount:
+  create: true
+  name: tempo
+
+replicas: 1
+
+tempo:
+  # Tempo 3.x: the backend scheduler/worker delete blocks older than this (replaces the old compactor).
+  retention: ${retention}h
+  reportingEnabled: false # no usage statistics to Grafana Labs
+
+  storage:
+    trace:
+      backend: s3
+      s3:
+        bucket: ${bucket}
+        endpoint: s3.${region}.amazonaws.com
+        region: ${region}
+        # No access_key / secret_key: Tempo's S3 client uses the AWS default chain, which
+        # includes EKS Pod Identity (AWS_CONTAINER_CREDENTIALS_FULL_URI on the pod).
+      # Write-ahead log: spans received but not yet in a block. On the PVC below, so a restart
+      # loses nothing that already arrived.
+      wal:
+        path: /var/tempo/wal
+
+  # Receivers: Alloy sends OTLP gRPC to :4317. The chart's jaeger receivers stay (its port
+  # templates need them); nothing sends jaeger, they cost nothing.
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+
+  # Metrics from traces: span metrics (rate, errors, duration per service + span name) and the
+  # service graph (who calls whom), remote-written into kps's Prometheus (remote-write receiver on,
+  # kps-values.yaml.tftpl). send_exemplars: each span-metrics bucket points at a real trace.
+  metricsGenerator:
+    enabled: true
+    registry:
+      external_labels:
+        cluster: expense-eks # same as Prometheus's externalLabels.cluster
+    storage:
+      path: /var/tempo/generator
+      remote_write:
+        - url: http://kps-prometheus.monitoring.svc:9090/api/v1/write
+          send_exemplars: true
+
+  # Which processors run, for every tenant (single tenant here). Span-metrics dimensions: the
+  # defaults only (service, span name, span kind, status code): no ids, no URLs.
+  overrides:
+    defaults:
+      metrics_generator:
+        processors: [service-graphs, span-metrics]
+
+  resources:
+    requests: { cpu: 100m, memory: 512Mi }
+    limits: { memory: 1Gi }
+
+# The WAL and the generator's working directory (/var/tempo). The traces themselves are in S3.
+# enableStatefulSetAutoDeletePVC stays false: this chart can only set whenDeleted AND whenScaled to
+# Delete, and drill T8 scales Tempo to 0 (that would delete the volume). On terraform destroy the PVC
+# goes with the monitoring namespace (k8s-platform.tf waits for it, then time_sleep.volume_cleanup).
+persistence:
+  enabled: true
+  enableStatefulSetAutoDeletePVC: false
+  storageClassName: gp3
+  accessModes: [ReadWriteOnce]
+  size: 10Gi
+
+# Ours is in k8s/platform/monitoring/tracing-servicemonitors.yaml (label release: kps).
+serviceMonitor:
+  enabled: false
+
+tempoQuery:
+  enabled: false # Grafana is the UI

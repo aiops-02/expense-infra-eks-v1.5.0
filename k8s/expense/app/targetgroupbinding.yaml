@@ -1,0 +1,46 @@
+# Applied by Terraform (k8s-expense.tf).
+# Connects the frontend Service to the Terraform-owned ALB target group.
+# The AWS Load Balancer Controller registers the frontend pod IPs (port 80) in the
+# target group and keeps them in sync as pods come and go.
+#
+# targetGroupName (not targetGroupARN): the fixed Terraform name expense-frontend.
+# The ARN changes every time Terraform recreates the target group (each class);
+# the name never does. Needs controller v2.12+ (the cluster runs v3.7.0).
+# targetType ip: the target group holds pod IPs, not nodes.
+# No networking: block: Terraform owns the security group rules (alb.tf).
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: frontend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: expense
+spec:
+  serviceRef:
+    name: frontend
+    port: 80
+  targetGroupName: expense-frontend
+  targetType: ip
+---
+# The SAME frontend Service in a second target group, expense-frontend-api: the ALB sends
+# https://<app host>/api/* there (listener rule priority 5, ahead of the host rule; alb.tf,
+# local.path_routes), so CloudWatch has the ALB's time and request count of /api/ requests alone.
+# ARN: terraform output frontend_api_tg_arn
+#   arn:aws:elasticloadbalancing:<region>:<account>:targetgroup/expense-frontend-api/<id>
+# (a new id on every apply: hence targetGroupName, as above). Destroyed with the binding above,
+# before the LB controller and the target groups (kubectl_manifest.frontend_tgb, k8s-expense.tf).
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: frontend-api
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: expense
+spec:
+  serviceRef:
+    name: frontend
+    port: 80
+  targetGroupName: expense-frontend-api
+  targetType: ip

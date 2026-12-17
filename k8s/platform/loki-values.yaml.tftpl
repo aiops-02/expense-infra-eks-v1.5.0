@@ -1,0 +1,124 @@
+# Loki values (community chart "loki", release loki, namespace monitoring). Owned by the platform team.
+# Applied by Terraform: helm_release.loki = templatefile(this file) (terraform/logging.tf).
+# Chart version: var.loki_chart_version. Every key below was checked against the pinned chart's
+# values.yaml and templates (monitoring/versions.md, "Loki chart").
+#
+# Template variables: bucket (the S3 bucket logging.tf creates), region, retention (hours).
+# Any other dollar-brace in this file must be written with a double dollar (Terraform templatefile).
+#
+# One Loki process (Monolithic) holds every component: distributor, ingester, querier, compactor
+# and ruler. Logs live in S3; the 10Gi volume only holds the WAL and local caches.
+
+# "Monolithic" is the chart's current name for single binary ("SingleBinary" is its deprecated alias).
+deploymentMode: Monolithic
+
+# The Pod Identity association (logging.tf) is for exactly this service account: monitoring/loki.
+serviceAccount:
+  create: true
+  name: loki
+
+loki:
+  # Tenantless: no X-Scope-OrgID header needed; everything is stored under the single tenant "fake".
+  # Ownership comes from the labels (namespace, team), not from tenants.
+  auth_enabled: false
+
+  commonConfig:
+    replication_factor: 1 # one copy: one pod
+
+  schemaConfig:
+    configs:
+      - from: "2026-01-01"
+        store: tsdb
+        object_store: s3
+        schema: v13
+        index:
+          prefix: index_
+          period: 24h # required by tsdb and by retention
+
+  storage:
+    type: s3
+    # One bucket for everything: chunks/ and index/ (logs), and the ruler's prefix. The chart has
+    # no "admin" bucket outside the enterprise edition.
+    bucketNames:
+      chunks: ${bucket}
+      ruler: ${bucket}
+    s3:
+      region: ${region}
+      # No accessKeyId / secretAccessKey on purpose: the AWS SDK finds the Pod Identity
+      # credentials the EKS agent hands to service account loki (terraform/logging.tf).
+
+  # When does a chunk leave memory for S3? Whichever comes first (written out for the class):
+  ingester:
+    chunk_target_size: 1572864 # ~1.5 MB compressed -> flush (reason "full")
+    chunk_idle_period: 30m # stream quiet for 30 min -> flush (reason "idle")
+    max_chunk_age: 2h # never keep a chunk in memory longer than 2 h (reason "max_age")
+
+  limits_config:
+    ingestion_rate_mb: 8 # per tenant (ours = the whole cluster), MB/s
+    ingestion_burst_size_mb: 16
+    per_stream_rate_limit: 1MB # lab value: low on purpose, so drill L4 can hit it
+    per_stream_rate_limit_burst: 2MB
+    max_label_names_per_series: 15
+    retention_period: ${retention}h
+    allow_structured_metadata: true # `level` travels as structured metadata, not as a label
+    # Loki 3 would add a label service_name (copied from app/container) and structured metadata
+    # detected_level (guessed from the text) to every stream on its own. Off: our labels are exactly
+    # the ones Alloy sets, and `level` is the one Alloy sets from what the apps really write.
+    discover_service_name: []
+    discover_log_levels: false
+
+  compactor:
+    retention_enabled: true # deletes chunks older than retention_period
+    delete_request_store: s3 # required once retention is on
+
+  # The ruler (inside the single binary) evaluates LogQL alert rules every minute and sends what
+  # fires to the same Alertmanager as Prometheus. Rules come from ConfigMaps (sidecar below).
+  rulerConfig:
+    alertmanager_url: http://kps-alertmanager.monitoring.svc:9093 # Service of kube-prometheus-stack
+    enable_api: true # GET /loki/api/v1/rules, /prometheus/api/v1/rules
+    storage:
+      type: local
+      local:
+        directory: /rules # /rules/<tenant>/<file>: the sidecar writes into /rules/fake
+    rule_path: /var/loki/rules-temp # the ruler's scratch copy (on the volume: the root FS is read-only)
+
+  # Usage statistics to Grafana Labs: off.
+  analytics:
+    reporting_enabled: false
+
+# ---- Rules sidecar: every ConfigMap labelled loki_rule: "1", in ANY namespace, becomes a rule file.
+# The team's rules live in the team's namespace (k8s/expense/monitoring/loki-rules.yaml).
+sidecar:
+  rules:
+    enabled: true
+    label: loki_rule
+    labelValue: "1"
+    searchNamespace: ALL
+    folder: /rules/fake # tenant "fake" (auth_enabled: false)
+
+# ---- The single binary
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: true
+    storageClass: gp3
+    size: 10Gi
+    # terraform destroy: the PVC (and its EBS volume) goes with the StatefulSet. Scaling to 0
+    # (drill L7) keeps it.
+    enableStatefulSetAutoDeletePVC: true
+    whenDeleted: Delete
+    whenScaled: Retain
+  resources:
+    requests: { cpu: 100m, memory: 512Mi }
+    limits: { memory: 1Gi }
+
+# ---- Switch off everything a single-binary lab doesn't need (several are ON by default and heavy)
+read: { replicas: 0 }
+write: { replicas: 0 }
+backend: { replicas: 0 }
+chunksCache: { enabled: false } # default asks for GBs of memory
+resultsCache: { enabled: false }
+lokiCanary: { enabled: false }
+test: { enabled: false }
+# Alloy and Grafana talk to the loki Service directly (http://loki.monitoring.svc:3100).
+gateway: { enabled: false }

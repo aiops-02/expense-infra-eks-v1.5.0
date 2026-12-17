@@ -1,0 +1,15 @@
+# Terraform: local state (one student, one stack) and provider cache
+*.tfstate*
+.terraform/
+.terraform.tfstate.lock.info
+*.tfplan
+crash.log
+crash.*.log
+
+# The only file a student edits: holds the Slack webhooks and the Gmail app password
+#terraform.tfvars
+*.auto.tfvars
+
+# promtool input extracted from the PrometheusRule objects (monitoring/tests/*-test.yml)
+monitoring/tests/rendered/
+terraform.tfvars

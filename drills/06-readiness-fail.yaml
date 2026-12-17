@@ -1,0 +1,34 @@
+# Drill 06: two nginx pods whose readiness probe asks for a page that doesn't exist (404).
+# They run, but are never Ready, so their Service would send them no traffic.
+# Expect: PodNotReady (both pods) and DeploymentReplicasMismatch in #expense-alerts after 3-4 min.
+# Look:   kubectl -n expense describe pod -l app.kubernetes.io/name=drill-06-readiness-fail
+#         (Readiness probe failed: HTTP probe failed with statuscode: 404)
+# Undo:   kubectl delete -f drills/06-readiness-fail.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drill-06-readiness-fail
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-06-readiness-fail }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app.kubernetes.io/name: drill-06-readiness-fail }
+  template:
+    metadata:
+      labels: { drill: "true", app.kubernetes.io/name: drill-06-readiness-fail }
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /not-here
+              port: http
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }

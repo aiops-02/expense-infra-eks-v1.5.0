@@ -1,0 +1,96 @@
+# Grafana Alloy values (chart grafana/alloy, release alloy, namespace monitoring). Owned by the platform team.
+# Applied by Terraform: helm_release.alloy (terraform/logging.tf). Chart version: var.alloy_chart_version.
+# Every key below was checked against the pinned chart's values.yaml and templates (monitoring/versions.md).
+#
+# Since v1.4.0 Alloy carries TRACES too: apps send OTLP to the Alloy on their own node (ports 4317/4318
+# below, Service internalTrafficPolicy: Local) and Alloy forwards to Tempo (config.alloy, steps 6-9).
+#
+# The pipeline itself is k8s/platform/alloy/config.alloy. Terraform passes it in as
+# alloy.configMap.content (file(), never templatefile(): `$1` is Alloy syntax). With the
+# config-reloader off (below) the chart puts a checksum of that content on the pod template
+# (checksum/config), so a change to config.alloy rolls the DaemonSet by itself, one node after the
+# other. Each pod keeps its read positions on the node, so a roll loses no lines.
+# The chart runs the content through Helm's tpl: config.alloy must not contain double curly braces.
+
+# One Alloy pod per node: each reads only the log files of ITS node (/var/log/pods).
+controller:
+  type: daemonset
+  # Every node, whatever taints it gets later (a node without Alloy = logs nobody collects).
+  tolerations:
+    - operator: Exists
+  volumes:
+    extra:
+      - name: alloy-data
+        hostPath:
+          path: /var/lib/alloy
+          type: DirectoryOrCreate
+
+alloy:
+  configMap:
+    create: true # content: from Terraform (config.alloy)
+
+  # hostPath /var/log, read-only: /var/log/pods/<namespace>_<pod>_<uid>/<container>/<n>.log
+  mounts:
+    varlog: true
+    # Alloy's data directory (the read position of every file) on the NODE, not in the container:
+    # a new Alloy pod on the same node continues where the old one stopped, no re-read, no gap.
+    extra:
+      - name: alloy-data
+        mountPath: /var/lib/alloy
+  storagePath: /var/lib/alloy
+
+  # Every component in config.alloy is GA in the pinned Alloy (otelcol.receiver.otlp,
+  # otelcol.processor.k8sattributes, otelcol.processor.batch, otelcol.exporter.otlp included):
+  # `alloy validate` fails on anything less stable (monitoring/versions.md).
+  stabilityLevel: generally-available
+  enableReporting: false # no usage statistics to Grafana Labs
+
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 384Mi }
+
+  # OTLP receivers (config.alloy step 6): container ports AND ports of the Service `alloy`.
+  # The apps' exporters point at alloy.monitoring.svc.cluster.local:4317 (backend) / :4317 (nginx).
+  extraPorts:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+      appProtocol: grpc
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP
+
+  # The node this pod runs on (downward API): config.alloy watches only pods with
+  # spec.nodeName = NODE_NAME.
+  extraEnv:
+    - name: NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+
+# The chart's RBAC stays as it is: it already allows get/list/watch on pods, namespaces, nodes and
+# replicasets, which otelcol.processor.k8sattributes needs (replicasets: to find a pod's Deployment
+# for k8s.deployment.name).
+
+# Service `alloy` (ports 12345 + 4317/4318 above). internalTrafficPolicy: Local = a pod that sends to
+# alloy.monitoring.svc reaches ONLY the Alloy pod on its own node, never one on another node:
+#   + spans don't cross nodes; k8sattributes sees the real pod IP (no NAT, same node)
+#   - if this node's Alloy is down (rolling, OOM), this node's spans are lost: there is no fallback to
+#     another node. The DaemonSet has one Alloy per node, so normally there is always a local one.
+service:
+  internalTrafficPolicy: Local
+
+# Off: a config change rolls the pods instead (checksum/config, see the header). One container
+# less per node.
+configReloader:
+  enabled: false
+
+# No PodLogs: we don't use that CRD.
+crds:
+  create: false
+
+# Ours is in k8s/platform/monitoring/logging-servicemonitors.yaml (label release: kps).
+serviceMonitor:
+  enabled: false

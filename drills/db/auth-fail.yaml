@@ -1,0 +1,22 @@
+# D02: someone guessing passwords. One failed login every 0.5 s as user expense with a WRONG
+# password (a made-up value: no secret here). MySQL counts Aborted_connects and, with
+# log_error_verbosity 3, logs "Access denied for user 'expense'@'<pod ip>'".
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill-d02-auth-fail
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-d02-auth-fail }
+spec:
+  restartPolicy: Never
+  containers:
+    - name: guess
+      image: mysql:8.4.13
+      command: ["sh", "-c"]
+      args:
+        - |
+          while true; do
+            MYSQL_PWD=wrong-guess mysql -h mysql -uexpense --connect-timeout=2 -e 'SELECT 1' 2>&1 | head -1
+            sleep 0.5
+          done
+      resources: { requests: { cpu: 10m, memory: 64Mi }, limits: { memory: 128Mi } }

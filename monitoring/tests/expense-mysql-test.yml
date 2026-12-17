@@ -1,0 +1,255 @@
+# promtool unit tests for the MySQL / connection-pool alerts (PrometheusRule expense-rules, group
+# expense_mysql) and BackendDBTimeHigh (PrometheusRule latency-rules). One scenario per database drill.
+#
+# scripts/check.sh extracts the specs first, then runs them; by hand, from the repo root:
+#   mkdir -p monitoring/tests/rendered
+#   yq '.spec' k8s/expense/monitoring/rules/expense-rules.yaml > monitoring/tests/rendered/expense-rules.yaml
+#   yq '.spec' k8s/expense/monitoring/latency-rules.yaml > monitoring/tests/rendered/latency-rules.yaml
+#   cd monitoring/tests && promtool test rules expense-mysql-test.yml
+#
+# Most checks read ALERTS{alertstate="firing"}: they compare the full set of firing MySQL/pool alerts
+# and their labels, so an extra or a missing alert fails the test. A few use alert_rule_test to
+# check the annotations as well. Series names as mysqld-exporter v0.21.0 and the backend image
+# eks-1.2.0 expose them (monitoring/versions.md). In the cluster the Operator adds namespace="expense"
+# to every selector; here the input series carry it.
+rule_files:
+  - rendered/expense-rules.yaml
+  - rendered/latency-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ------------------------------------------------------------------ healthy: nothing fires
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x20' }
+      - { series: 'mysql_global_status_uptime{job="mysql", namespace="expense", pod="mysql-0"}', values: '3600+60x20' }
+      - { series: 'mysql_global_status_threads_connected{job="mysql", namespace="expense", pod="mysql-0"}', values: '12x20' }
+      - { series: 'mysql_global_variables_max_connections{job="mysql", namespace="expense", pod="mysql-0"}', values: '50x20' }
+      - { series: 'mysql_global_status_threads_running{job="mysql", namespace="expense", pod="mysql-0"}', values: '2x20' }
+      - { series: 'mysql_global_status_connection_errors_total{job="mysql", namespace="expense", pod="mysql-0", error="max_connections"}', values: '0x20' }
+      - { series: 'mysql_global_status_aborted_connects{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+1x20' }
+      - { series: 'mysql_global_status_innodb_row_lock_waits{job="mysql", namespace="expense", pod="mysql-0"}', values: '0x20' }
+      - { series: 'mysql_global_status_innodb_row_lock_time{job="mysql", namespace="expense", pod="mysql-0"}', values: '0x20' }
+      - { series: 'mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total{job="mysql", namespace="expense", pod="mysql-0"}', values: '0x20' }
+      - { series: 'mysql_global_status_innodb_buffer_pool_reads{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+60x20' }
+      - { series: 'mysql_global_status_innodb_buffer_pool_read_requests{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+60000x20' }
+      - { series: 'mysql_global_status_slow_queries{job="mysql", namespace="expense", pod="mysql-0"}', values: '0x20' }
+      - { series: 'mysql_info_schema_processlist_threads{job="mysql", namespace="expense", pod="mysql-0", command="query", state="executing"}', values: '1x20' }
+      - { series: 'mysql_info_schema_processlist_seconds{job="mysql", namespace="expense", pod="mysql-0", command="query", state="executing"}', values: '1x20' }
+      - { series: 'mysql_perf_schema_events_statements_seconds_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}', values: '0+1.8x20' }
+      - { series: 'mysql_perf_schema_events_statements_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}', values: '0+600x20' }
+      - { series: 'db_pool_size{job="backend", namespace="expense", pod="backend-1"}', values: '10x20' }
+      - { series: 'db_pool_connections{job="backend", namespace="expense", pod="backend-1", state="in_use"}', values: '3x20' }
+      - { series: 'db_pool_connections{job="backend", namespace="expense", pod="backend-1", state="idle"}', values: '7x20' }
+      - { series: 'db_pool_waiting_requests{job="backend", namespace="expense", pod="backend-1"}', values: '0x20' }
+      - { series: 'db_pool_acquire_seconds_sum{job="backend", namespace="expense", pod="backend-1"}', values: '0+0.6x20' }
+      - { series: 'db_pool_acquire_seconds_count{job="backend", namespace="expense", pod="backend-1"}', values: '0+600x20' }
+      - { series: 'db_errors_total{job="backend", namespace="expense", pod="backend-1", code="ER_CON_COUNT_ERROR"}', values: '0x20' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 15m
+        exp_samples: []
+      - expr: round(mysql:buffer_pool_hit:ratio5m, 0.001)
+        eval_time: 15m
+        exp_samples: [{ labels: '{job="mysql"}', value: 0.999 }]
+      - expr: round(backend:db_pool_in_use:ratio, 0.01)
+        eval_time: 15m
+        exp_samples: [{ labels: '{job="backend"}', value: 0.3 }]
+      - expr: round(mysql:statement_server_seconds:avg5m * 1000)
+        eval_time: 15m
+        exp_samples: [{ labels: '{job="mysql"}', value: 3 }]
+
+  # ------------------------------------------------------------------ D01: too many connections
+  # max_connections lowered to 10, a hog holds them all; new connections are refused (2/s).
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_global_status_threads_connected{job="mysql", namespace="expense", pod="mysql-0"}', values: '10x15' }
+      - { series: 'mysql_global_variables_max_connections{job="mysql", namespace="expense", pod="mysql-0"}', values: '10x15' }
+      - { series: 'mysql_global_status_connection_errors_total{job="mysql", namespace="expense", pod="mysql-0", error="max_connections"}', values: '0+120x15' }
+      - { series: 'db_errors_total{job="backend", namespace="expense", pod="backend-1", code="ER_CON_COUNT_ERROR"}', values: '0+60x15' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLConnectionsNearLimit", severity="warning", team="expense", job="mysql", namespace="expense", pod="mysql-0"}'
+            value: 1
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLConnectionsRefused", severity="critical", team="expense", job="mysql"}'
+            value: 1
+          - labels: 'ALERTS{alertstate="firing", alertname="BackendDBErrors", severity="warning", team="expense", job="backend", code="ER_CON_COUNT_ERROR"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: MySQLConnectionsRefused
+        exp_alerts:
+          - exp_labels: { severity: critical, team: expense, job: mysql }
+            exp_annotations:
+              summary: "MySQL refuses connections: max_connections reached"
+              description: "New connections fail with ER_CON_COUNT_ERROR (Too many connections). The backend's requests fail (BackendDBErrors is muted while this fires). `SHOW VARIABLES LIKE 'max_connections'; SHOW PROCESSLIST;` in `drills/db/mysql-shell.sh`."
+              dashboard: /d/expense-mysql
+              logql: '{namespace="expense", container="backend"} | json | err_code="ER_CON_COUNT_ERROR"'
+
+  # ------------------------------------------------------------------ D02: wrong password, every 0.5 s
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_global_status_aborted_connects{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+120x15' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLAuthFailures", severity="warning", team="expense", job="mysql"}'
+            value: 1
+
+  # ------------------------------------------------------------------ D08: six SELECT SLEEP(120)
+  # 7 threads running (6 + the exporter's own query); 6 threads in state user_sleep, aged 10 s more each minute.
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_global_status_threads_running{job="mysql", namespace="expense", pod="mysql-0"}', values: '1 1 7x13' }
+      - { series: 'mysql_info_schema_processlist_threads{job="mysql", namespace="expense", pod="mysql-0", command="query", state="user_sleep"}', values: '_ _ 6x13' }
+      - { series: 'mysql_info_schema_processlist_seconds{job="mysql", namespace="expense", pod="mysql-0", command="query", state="user_sleep"}', values: '_ _ 6+360x13' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLThreadsRunningHigh", severity="warning", team="expense", job="mysql"}'
+            value: 1
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLLongRunningQuery", severity="warning", team="expense", job="mysql", state="user_sleep"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: MySQLLongRunningQuery
+        exp_alerts: [] # just started: 1 s on average
+      - eval_time: 6m
+        alertname: MySQLLongRunningQuery
+        exp_alerts:
+          - exp_labels: { severity: warning, team: expense, job: mysql, state: user_sleep }
+            exp_annotations:
+              summary: "MySQL queries running for 4m 1s (state user_sleep)"
+              description: "Statements in state user_sleep have been running for over a minute on average. Find them: `SELECT id, user, time, state, LEFT(info, 80) FROM information_schema.processlist WHERE command = 'Query' ORDER BY time DESC;` then `KILL QUERY <id>`."
+              dashboard: /d/expense-mysql
+
+  # ------------------------------------------------------------------ D04: an open transaction holds rows
+  # 6 waits a minute, each ending after innodb_lock_wait_timeout (50 s = 50000 ms).
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_global_status_innodb_row_lock_waits{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+6x15' }
+      - { series: 'mysql_global_status_innodb_row_lock_time{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+300000x15' }
+      - { series: 'db_errors_total{job="backend", namespace="expense", pod="backend-1", code="ER_LOCK_WAIT_TIMEOUT"}', values: '0+6x15' }
+    promql_expr_test:
+      - expr: round(mysql:row_lock_wait_avg_seconds:rate5m)
+        eval_time: 10m
+        exp_samples: [{ labels: '{job="mysql"}', value: 50 }]
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLRowLockWaits", severity="warning", team="expense", job="mysql"}'
+            value: 1
+
+  # ------------------------------------------------------------------ D05: one deadlock
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total{job="mysql", namespace="expense", pod="mysql-0"}', values: '0x5 1x10' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLDeadlocks", severity="warning", team="expense", job="mysql"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 14m
+        exp_samples: [] # older than 5 minutes: resolved
+
+  # ------------------------------------------------------------------ D13: tiny buffer pool
+  # 100 disk reads/s out of 1000 page requests/s: hit ratio 0.9.
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_global_status_innodb_buffer_pool_reads{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+6000x15' }
+      - { series: 'mysql_global_status_innodb_buffer_pool_read_requests{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+60000x15' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLBufferPoolHitLow", severity="warning", team="expense", job="mysql"}'
+            value: 1
+
+  # ------------------------------------------------------------------ D03: missing index -> slow queries
+  # 0.5 slow queries/s, MySQL server time per statement 120 ms.
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_global_status_slow_queries{job="mysql", namespace="expense", pod="mysql-0"}', values: '0+30x15' }
+      - { series: 'mysql_perf_schema_events_statements_seconds_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}', values: '0+72x15' }
+      - { series: 'mysql_perf_schema_events_statements_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}', values: '0+600x15' }
+      # another schema (the exporter's own queries): must not count
+      - { series: 'mysql_perf_schema_events_statements_seconds_total{job="mysql", namespace="expense", pod="mysql-0", schema="performance_schema", digest="def", digest_text="SELECT ..."}', values: '0+600x15' }
+      - { series: 'mysql_perf_schema_events_statements_total{job="mysql", namespace="expense", pod="mysql-0", schema="performance_schema", digest="def", digest_text="SELECT ..."}', values: '0+60x15' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLSlowQueriesHigh", severity="warning", team="expense", job="mysql", namespace="expense", pod="mysql-0"}'
+            value: 1
+          - labels: 'ALERTS{alertstate="firing", alertname="BackendDBTimeHigh", severity="warning", team="expense"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: BackendDBTimeHigh
+        exp_alerts:
+          - exp_labels: { severity: warning, team: expense }
+            exp_annotations:
+              summary: "MySQL spends 120ms per statement (schema expense)"
+              description: "The queries themselves got slow inside MySQL (not the network: compare DBNetworkGapHigh). Find the statement: Expense / MySQL -> Statements by server time; then the slow log (logql below) and EXPLAIN it in `drills/db/mysql-shell.sh`. Locks: `SELECT * FROM performance_schema.data_lock_waits;`"
+              dashboard: /d/expense-journey
+              logql: '{namespace="expense", container="slow-log"} |= "Query_time" !~ "User@Host: exporter" !~ "throttle:"'
+              traceql: '{ resource.service.name = "expense-backend" && span.db.system.name = "mysql" && duration > 50ms }'
+
+  # ------------------------------------------------------------------ D14: MySQL restarted at minute 5
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'mysql_global_status_uptime{job="mysql", namespace="expense", pod="mysql-0"}', values: '3600+60x4 30+60x10' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 4m
+        exp_samples: []
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="MySQLRestarted", severity="warning", team="expense", job="mysql", namespace="expense", pod="mysql-0"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 12m
+        exp_samples: [] # up for more than 5 minutes again
+
+  # ------------------------------------------------------------------ D06: DB_POOL_SIZE=2 under load
+  # Both connections busy, 5 requests waiting, 0.4 s average wait for a connection.
+  - interval: 1m
+    input_series:
+      - { series: 'mysql_up{job="mysql", namespace="expense", pod="mysql-0"}', values: '1x15' }
+      - { series: 'db_pool_size{job="backend", namespace="expense", pod="backend-1"}', values: '2x15' }
+      - { series: 'db_pool_connections{job="backend", namespace="expense", pod="backend-1", state="in_use"}', values: '2x15' }
+      - { series: 'db_pool_connections{job="backend", namespace="expense", pod="backend-1", state="idle"}', values: '0x15' }
+      - { series: 'db_pool_waiting_requests{job="backend", namespace="expense", pod="backend-1"}', values: '5x15' }
+      - { series: 'db_pool_acquire_seconds_sum{job="backend", namespace="expense", pod="backend-1"}', values: '0+240x15' }
+      - { series: 'db_pool_acquire_seconds_count{job="backend", namespace="expense", pod="backend-1"}', values: '0+600x15' }
+      # a second pod that is fine: not part of the exhausted alert
+      - { series: 'db_pool_size{job="backend", namespace="expense", pod="backend-2"}', values: '2x15' }
+      - { series: 'db_pool_connections{job="backend", namespace="expense", pod="backend-2", state="in_use"}', values: '1x15' }
+      - { series: 'db_pool_waiting_requests{job="backend", namespace="expense", pod="backend-2"}', values: '0x15' }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing", alertname=~"MySQL.*|BackendDB.*"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertstate="firing", alertname="BackendDBPoolExhausted", severity="critical", team="expense", job="backend", pod="backend-1"}'
+            value: 1
+          - labels: 'ALERTS{alertstate="firing", alertname="BackendDBPoolWaitHigh", severity="warning", team="expense", job="backend"}'
+            value: 1
+      - expr: round(backend:db_pool_in_use:ratio, 0.01)
+        eval_time: 10m
+        exp_samples: [{ labels: '{job="backend"}', value: 0.75 }]

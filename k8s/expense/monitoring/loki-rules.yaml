@@ -1,0 +1,130 @@
+# The expense team's LOG alerts: LogQL rules, evaluated every minute by Loki's ruler, sent to the
+# same Alertmanager as the Prometheus alerts. Applied by Terraform (k8s-expense.tf).
+#
+# How Loki finds them: a ConfigMap labelled loki_rule: "1", in any namespace. Loki's rules sidecar
+# copies each key into /rules/fake/ (tenant "fake": Loki runs tenantless). It lives here, in the
+# team's own namespace, next to the team's other monitoring objects.
+#
+# IMPORTANT: the Prometheus Operator's namespace enforcement (kps values) does NOT apply to Loki
+# rules. Nothing adds namespace="expense" for us: every alert below carries `team` and `namespace`
+# itself, or it would not reach #expense-alerts (the expense AlertmanagerConfig matches on
+# namespace="expense"; root route 2 stops team alerts at the platform).
+#
+# Annotation `logql`: the query to paste into Grafana -> Explore -> Loki. The expense Slack
+# message prints it.
+#
+# What the logs really look like (monitoring/versions.md):
+#   backend  JSON since image eks-1.1.0 (pino): one line per request, "level" as text,
+#            request_id, route, res.statusCode, responseTime; a failed request carries err.code in
+#            that same line (no separate error line). `| json` flattens nested keys with "_":
+#            err.code -> err_code, res.statusCode -> res_statusCode, req.method -> req_method.
+#            No probe log.
+#   frontend nginx JSON access log (k8s/expense/app/frontend.yaml) + plain-text nginx error log
+#   mysql    plain-text error log; slow-log: the slow query log, one entry = one line (Alloy multiline)
+#
+# Check: scripts/check.sh (lokitool rules lint/check); after deploy: the Loki ruler API
+#   kubectl -n monitoring port-forward svc/loki 3100 && curl -s localhost:3100/loki/api/v1/rules
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: expense-loki-rules
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: expense-loki-rules
+    app.kubernetes.io/part-of: expense
+    loki_rule: "1" # the Loki rules sidecar loads every ConfigMap with this label
+data:
+  expense-logs.yaml: |
+    groups:
+      - name: expense_logs
+        rules:
+          # level="error" is structured metadata: Alloy (k8s/platform/alloy/config.alloy) copies the
+          # JSON field "level" next to each line, so this needs no `| json`. The backend writes
+          # level error for every request that ends in a 5xx: one line per failed request.
+          # More than 10 in 2 minutes = something is broken for users (class window; production: [5m]).
+          - alert: BackendErrorLogsHigh
+            expr: |
+              sum(count_over_time({namespace="expense", container="backend"} | level="error" [2m])) > 10
+            # class value; production: for: 2m
+            for: 1m
+            labels: { severity: warning, team: expense, namespace: expense }
+            annotations:
+              summary: "Backend logged {{ $value }} errors in 2 minutes"
+              description: "Requests that ended in a 5xx. `err_code` says why (ENOTFOUND / ECONNREFUSED = database, ER_... = SQL); `route` says where. By route: sum by (route) (count_over_time({namespace=\"expense\", container=\"backend\"} | json | level=\"error\" [2m]))"
+              logql: '{namespace="expense", container="backend"} | level="error"'
+
+          # The backend's requests fail to reach MySQL, read from the JSON field err.code (err_code
+          # after `| json`). With MySQL scaled to 0 the headless Service has no address, so the
+          # error is ENOTFOUND (DNS), not ECONNREFUSED; a dying pod gives ECONNREFUSED, a broken
+          # pooled connection PROTOCOL_CONNECTION_LOST.
+          # Only REQUESTS log: within ~30 s the backend's readiness probe (which never logs) takes the
+          # pods out of the Service and the errors stop, so the 2-minute window keeps the alert up.
+          - alert: BackendCannotReachMySQL
+            expr: |
+              sum(count_over_time({namespace="expense", container="backend"} | json | err_code=~"ENOTFOUND|ECONNREFUSED|ETIMEDOUT|PROTOCOL_CONNECTION_LOST" [2m])) > 0
+            for: 1m
+            labels: { severity: critical, team: expense, namespace: expense }
+            annotations:
+              summary: "Backend requests fail to reach MySQL"
+              description: "{{ $value }} backend requests in 2 minutes failed with a connection error to MySQL. Check the database: `kubectl -n expense get pods -l app.kubernetes.io/name=mysql`, alert MySQLDown."
+              logql: '{namespace="expense", container="backend"} | json | err_code=~"ENOTFOUND|ECONNREFUSED|ETIMEDOUT|PROTOCOL_CONNECTION_LOST"'
+
+          # Real 5xx answers from nginx, read from the JSON field `status` (a number).
+          # __error__="" drops the lines `| json` can't parse: the plain-text nginx error log in the
+          # same stream.
+          - alert: FrontendServing5xx
+            expr: |
+              sum(count_over_time({namespace="expense", container="frontend"} | json | __error__="" | status >= 500 [2m])) > 20
+            # class value; production: for: 2m
+            for: 1m
+            labels: { severity: warning, team: expense, namespace: expense }
+            annotations:
+              summary: "Frontend answered {{ $value }} requests with 5xx in 2 minutes"
+              description: "nginx returned 5xx: 502/504 = the backend is unreachable or too slow (`upstream_status` in the line), 500 = the backend's own error. Compare with BackendErrorLogsHigh."
+              logql: '{namespace="expense", container="frontend"} | json | __error__="" | status >= 500'
+
+      # MySQL's own logs (v1.4.0, Changes 01). Two streams of the mysql-0 pod:
+      #   container="slow-log"  the slow query log, streamed from its file by the slow-log sidecar;
+      #                         Alloy joins the ~5 lines of one entry into ONE log line
+      #   container="mysql"     the error log on stderr (plain text; log_error_verbosity 3 = notes too)
+      # The pair to teach: MySQLSlowQueriesHigh (metric: HOW MANY) vs MySQLSlowQueryLogged (log:
+      # WHICH query, with the request's traceparent -> TraceID (SQL) link in Grafana).
+      - name: expense_mysql_logs
+        rules:
+          # One entry per statement slower than long_query_time (0.5 s, mysql-config) or not using
+          # an index (throttled to 10/min). "Query_time" appears once per entry. Second guard next to
+          # min_examined_row_limit (mysql-config): never count mysqld-exporter's own queries, nor
+          # MySQL's once-a-minute throttle summary ("throttle: N 'index not used' warning(s) suppressed").
+          - alert: MySQLSlowQueryLogged
+            expr: |
+              sum(count_over_time({namespace="expense", container="slow-log"} |= "Query_time" !~ "User@Host: exporter" !~ "throttle:" [5m])) > 5
+            for: 0m
+            labels: { severity: warning, team: expense, namespace: expense }
+            annotations:
+              summary: "MySQL logged {{ $value }} slow queries in 5 minutes"
+              description: "Each slow-log entry has Query_time, Rows_examined and the SQL with the request's traceparent comment. Slowest first: Expense / MySQL -> Logs -> Top slow queries. Then EXPLAIN the statement in drills/db/mysql-shell.sh."
+              logql: '{namespace="expense", container="slow-log"} |= "Query_time" !~ "User@Host: exporter" !~ "throttle:" | regexp "Query_time: (?P<query_time>[0-9.]+)\\s+Lock_time: (?P<lock_time>[0-9.]+)\\s+Rows_sent: (?P<rows_sent>\\d+)\\s+Rows_examined: (?P<rows_examined>\\d+)"'
+
+          # Failed logins, with user and host: "Access denied for user 'x'@'10.0.1.23'".
+          # Notes are logged because of log_error_verbosity = 3 (mysql-config).
+          - alert: MySQLAccessDeniedLogged
+            expr: |
+              sum(count_over_time({namespace="expense", container="mysql"} |= "Access denied" [5m])) > 10
+            for: 0m
+            labels: { severity: warning, team: expense, namespace: expense }
+            annotations:
+              summary: "MySQL refused {{ $value }} logins in 5 minutes"
+              description: "Wrong password or unknown user. The line names the user and the client host (pod IP): `kubectl get pods -A -o wide | grep <ip>`. Same story as the metric alert MySQLAuthFailures."
+              logql: '{namespace="expense", container="mysql"} |= "Access denied"'
+
+          # innodb_print_all_deadlocks = ON (mysql-config): every deadlock's full report goes to the
+          # error log, starting with "Transactions deadlock detected". Case-insensitive on purpose.
+          - alert: MySQLDeadlockLogged
+            expr: |
+              sum(count_over_time({namespace="expense", container="mysql"} |~ "(?i)deadlock" [5m])) > 0
+            for: 0m
+            labels: { severity: warning, team: expense, namespace: expense }
+            annotations:
+              summary: "MySQL logged a deadlock report"
+              description: "Two transactions locked rows in opposite order. The report shows both transactions, their statements and the rows; MySQL rolled back the one marked WE ROLL BACK TRANSACTION. Metric side: MySQLDeadlocks."
+              logql: '{namespace="expense", container="mysql"} |~ "(?i)deadlock"'

@@ -1,0 +1,336 @@
+#!/bin/bash
+# expense-ws userdata (rendered by Terraform: workstation.tf).
+# The JoinDevOps AMI may already carry some tools: every step checks first and
+# installs only what is missing or wrong. Re-running it is safe.
+# Log: /var/log/workstation-setup.log
+
+LOG=/var/log/workstation-setup.log
+exec > >(tee -a "$LOG") 2>&1
+
+USER_NAME="${user}"
+USER_HOME="/home/${user}"
+REGION="${region}"
+CLUSTER="${cluster_name}"
+CLUSTER_VERSION="${cluster_version}"
+HELM_VERSION="${helm_version}"
+K9S_VERSION="${k9s_version}"
+
+export PATH="/usr/local/bin:$PATH"
+TMP=$(mktemp -d)
+cd "$TMP" || exit 1
+
+R="\e[31m"; G="\e[32m"; Y="\e[33m"; N="\e[0m"
+
+VALIDATE() {
+  if [ "$1" -ne 0 ]; then
+    echo -e "$2 ... $${R}FAILURE$${N}"
+    exit 1
+  else
+    echo -e "$2 ... $${G}SUCCESS$${N}"
+  fi
+}
+
+SKIP() { echo -e "$1 ... $${Y}SKIPPING$${N}"; }
+
+echo "==== workstation setup started $(date -u +%FT%TZ)"
+
+case "$(uname -m)" in
+  x86_64)  ARCH=amd64; AWS_ARCH=x86_64 ;;
+  aarch64) ARCH=arm64; AWS_ARCH=aarch64 ;;
+  *) echo "unsupported architecture $(uname -m)"; exit 1 ;;
+esac
+
+PKG=$(command -v dnf || command -v yum)
+
+# ---- 1. Base packages ----------------------------------------------------------
+for p in git jq unzip tar bash-completion; do
+  if rpm -q "$p" &>/dev/null; then
+    SKIP "package $p already installed"
+  else
+    "$PKG" install -y "$p"
+    VALIDATE $? "installing $p"
+  fi
+done
+
+# ---- 2. AWS CLI v2 -------------------------------------------------------------
+if aws --version 2>&1 | grep -q '^aws-cli/2'; then
+  SKIP "AWS CLI v2 already installed ($(aws --version 2>&1))"
+else
+  curl -fsSL -o awscliv2.zip "https://awscli.amazonaws.com/awscli-exe-linux-$AWS_ARCH.zip" &&
+    unzip -q awscliv2.zip &&
+    ./aws/install -i /usr/local/aws-cli -b /usr/local/bin --update
+  VALIDATE $? "installing AWS CLI v2"
+fi
+# A v1 `aws` left in /usr/bin would break `aws eks get-token` for kubectl.
+if [ -x /usr/bin/aws ] && ! /usr/bin/aws --version 2>&1 | grep -q '^aws-cli/2'; then
+  ln -sf /usr/local/bin/aws /usr/bin/aws
+  VALIDATE $? "pointing /usr/bin/aws at AWS CLI v2"
+fi
+
+# ---- 3. No static credentials: the instance role is always the identity -------
+for f in /root/.aws/credentials "$USER_HOME/.aws/credentials"; do
+  if [ -f "$f" ]; then
+    rm -f "$f"
+    VALIDATE $? "removing static credentials $f"
+  else
+    SKIP "no static credentials in $f"
+  fi
+done
+
+# ---- 4. kubectl matching the cluster minor -------------------------------------
+KUBECTL_VERSION=$(curl -fsSL "https://dl.k8s.io/release/stable-$CLUSTER_VERSION.txt")
+VALIDATE $? "resolving kubectl version for $CLUSTER_VERSION ($KUBECTL_VERSION)"
+CURRENT=$(kubectl version --client -o json 2>/dev/null | jq -r '.clientVersion.gitVersion' 2>/dev/null)
+if [ "$CURRENT" = "$KUBECTL_VERSION" ] && [ "$(command -v kubectl)" = /usr/local/bin/kubectl ]; then
+  SKIP "kubectl $KUBECTL_VERSION already installed"
+else
+  URL="https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/$ARCH/kubectl"
+  curl -fsSL -o kubectl "$URL" &&
+    curl -fsSL -o kubectl.sha256 "$URL.sha256" &&
+    echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check --quiet &&
+    install -m 0755 kubectl /usr/local/bin/kubectl
+  VALIDATE $? "installing kubectl $KUBECTL_VERSION (was: $${CURRENT:-none})"
+fi
+# Replace an older kubectl shipped by the AMI so no PATH order can pick it.
+for old in /usr/bin/kubectl /bin/kubectl; do
+  if [ -e "$old" ] && [ "$(readlink -f "$old")" != /usr/local/bin/kubectl ]; then
+    ln -sf /usr/local/bin/kubectl "$old"
+    VALIDATE $? "replacing old $old"
+  fi
+done
+
+# ---- 5. Helm -------------------------------------------------------------------
+if [ "$(helm version --template '{{.Version}}' 2>/dev/null)" = "$HELM_VERSION" ]; then
+  SKIP "helm $HELM_VERSION already installed"
+else
+  F="helm-$HELM_VERSION-linux-$ARCH.tar.gz"
+  curl -fsSL -o "$F" "https://get.helm.sh/$F" &&
+    curl -fsSL -o "$F.sha256sum" "https://get.helm.sh/$F.sha256sum" &&
+    sha256sum --check --quiet "$F.sha256sum" &&
+    tar -xzf "$F" &&
+    install -m 0755 "linux-$ARCH/helm" /usr/local/bin/helm
+  VALIDATE $? "installing helm $HELM_VERSION"
+fi
+
+# ---- 6. k9s --------------------------------------------------------------------
+if k9s version --short 2>/dev/null | grep -qw "$K9S_VERSION"; then
+  SKIP "k9s $K9S_VERSION already installed"
+else
+  F="k9s_Linux_$ARCH.tar.gz"
+  BASE="https://github.com/derailed/k9s/releases/download/$K9S_VERSION"
+  curl -fsSL -o "$F" "$BASE/$F" &&
+    curl -fsSL -o k9s-checksums.sha256 "$BASE/checksums.sha256" &&
+    grep " $F\$" k9s-checksums.sha256 | sha256sum --check --quiet &&
+    tar -xzf "$F" k9s &&
+    install -m 0755 k9s /usr/local/bin/k9s
+  VALIDATE $? "installing k9s $K9S_VERSION"
+fi
+
+# ---- 7. promtool, amtool, lokitool, alloy, yq (config checks: scripts/check.sh) -
+# Official GitHub releases, checksum-verified. Each version gets its own folder
+# /opt/<tool>-<version>; /opt/<tool> points at the current one and /usr/local/bin
+# links to the binary through it. A new version = a new folder + re-pointed links.
+PROMETHEUS_VERSION="${prometheus_version}"
+ALERTMANAGER_VERSION="${alertmanager_version}"
+YQ_VERSION="${yq_version}"
+LOKI_VERSION="${loki_version}"
+ALLOY_VERSION="${alloy_version}"
+
+# link_tool <dir> <name> <binary...>: /opt/<name> -> <dir>, /usr/local/bin/<binary> -> /opt/<name>/<binary>
+link_tool() {
+  local dir="$1" name="$2"
+  shift 2
+  ln -sfn "$dir" "/opt/$name" || return 1
+  for b in "$@"; do
+    ln -sf "/opt/$name/$b" "/usr/local/bin/$b" || return 1
+  done
+}
+
+# promtool: from the Prometheus release (the server binary comes along, unused)
+V="$${PROMETHEUS_VERSION#v}"
+DIR="/opt/prometheus-$V"
+if [ -x "$DIR/promtool" ] && [ "$(readlink -f /usr/local/bin/promtool)" = "$DIR/promtool" ]; then
+  SKIP "promtool $PROMETHEUS_VERSION already installed ($DIR)"
+else
+  F="prometheus-$V.linux-$ARCH.tar.gz"
+  BASE="https://github.com/prometheus/prometheus/releases/download/$PROMETHEUS_VERSION"
+  curl -fsSL -o "$F" "$BASE/$F" &&
+    curl -fsSL -o prometheus-sha256sums.txt "$BASE/sha256sums.txt" &&
+    grep " $F\$" prometheus-sha256sums.txt | sha256sum --check --quiet &&
+    tar -xzf "$F" &&
+    rm -rf "$DIR" && mv "prometheus-$V.linux-$ARCH" "$DIR" &&
+    link_tool "$DIR" prometheus promtool
+  VALIDATE $? "installing promtool $PROMETHEUS_VERSION ($DIR)"
+fi
+
+# amtool: from the Alertmanager release
+V="$${ALERTMANAGER_VERSION#v}"
+DIR="/opt/alertmanager-$V"
+if [ -x "$DIR/amtool" ] && [ "$(readlink -f /usr/local/bin/amtool)" = "$DIR/amtool" ]; then
+  SKIP "amtool $ALERTMANAGER_VERSION already installed ($DIR)"
+else
+  F="alertmanager-$V.linux-$ARCH.tar.gz"
+  BASE="https://github.com/prometheus/alertmanager/releases/download/$ALERTMANAGER_VERSION"
+  curl -fsSL -o "$F" "$BASE/$F" &&
+    curl -fsSL -o alertmanager-sha256sums.txt "$BASE/sha256sums.txt" &&
+    grep " $F\$" alertmanager-sha256sums.txt | sha256sum --check --quiet &&
+    tar -xzf "$F" &&
+    rm -rf "$DIR" && mv "alertmanager-$V.linux-$ARCH" "$DIR" &&
+    link_tool "$DIR" alertmanager amtool
+  VALIDATE $? "installing amtool $ALERTMANAGER_VERSION ($DIR)"
+fi
+
+# lokitool: from the Loki release (a zip with one binary). LogQL rule lint/check.
+V="$${LOKI_VERSION#v}"
+DIR="/opt/lokitool-$V"
+if [ -x "$DIR/lokitool" ] && [ "$(readlink -f /usr/local/bin/lokitool)" = "$DIR/lokitool" ]; then
+  SKIP "lokitool $LOKI_VERSION already installed ($DIR)"
+else
+  F="lokitool-linux-$ARCH.zip"
+  BASE="https://github.com/grafana/loki/releases/download/$LOKI_VERSION"
+  curl -fsSL -o "$F" "$BASE/$F" &&
+    curl -fsSL -o loki-SHA256SUMS "$BASE/SHA256SUMS" &&
+    grep " $F\$" loki-SHA256SUMS | sha256sum --check --quiet &&
+    unzip -oq "$F" &&
+    mkdir -p "$DIR" && install -m 0755 "lokitool-linux-$ARCH" "$DIR/lokitool" &&
+    link_tool "$DIR" lokitool lokitool
+  VALIDATE $? "installing lokitool $LOKI_VERSION ($DIR)"
+fi
+
+# alloy: from the Alloy release (a zip with one binary). Only for `alloy fmt` / `alloy validate`
+# of k8s/platform/alloy/config.alloy; nothing runs it as a service here.
+V="$${ALLOY_VERSION#v}"
+DIR="/opt/alloy-$V"
+if [ -x "$DIR/alloy" ] && [ "$(readlink -f /usr/local/bin/alloy)" = "$DIR/alloy" ]; then
+  SKIP "alloy $ALLOY_VERSION already installed ($DIR)"
+else
+  F="alloy-linux-$ARCH.zip"
+  BASE="https://github.com/grafana/alloy/releases/download/$ALLOY_VERSION"
+  curl -fsSL -o "$F" "$BASE/$F" &&
+    curl -fsSL -o alloy-SHA256SUMS "$BASE/SHA256SUMS" &&
+    grep " $F\$" alloy-SHA256SUMS | sha256sum --check --quiet &&
+    unzip -oq "$F" &&
+    mkdir -p "$DIR" && install -m 0755 "alloy-linux-$ARCH" "$DIR/alloy" &&
+    link_tool "$DIR" alloy alloy
+  VALIDATE $? "installing alloy $ALLOY_VERSION ($DIR)"
+fi
+
+# yq (mikefarah, Go): one binary. Its `checksums` file has one column per hash type,
+# in the order listed in `checksums_hashes_order`; column 1 is the file name.
+DIR="/opt/yq-$YQ_VERSION"
+if [ -x "$DIR/yq" ] && [ "$(readlink -f /usr/local/bin/yq)" = "$DIR/yq" ]; then
+  SKIP "yq $YQ_VERSION already installed ($DIR)"
+else
+  F="yq_linux_$ARCH"
+  BASE="https://github.com/mikefarah/yq/releases/download/$YQ_VERSION"
+  curl -fsSL -o "$F" "$BASE/$F" &&
+    curl -fsSL -o yq-checksums "$BASE/checksums" &&
+    curl -fsSL -o yq-hashes-order "$BASE/checksums_hashes_order" &&
+    COL=$(($(grep -n '^SHA-256$' yq-hashes-order | cut -d: -f1) + 1)) &&
+    echo "$(awk -v f="$F" -v c="$COL" '$1 == f { print $c }' yq-checksums)  $F" | sha256sum --check --quiet &&
+    mkdir -p "$DIR" && install -m 0755 "$F" "$DIR/yq" &&
+    link_tool "$DIR" yq yq
+  VALIDATE $? "installing yq $YQ_VERSION ($DIR)"
+fi
+
+# k6 (load/journey.js: the journey, drills D12 and D20), from the k6 package repository the way the
+# README ("Load test") documents it. repo.rpm adds dl.k6.io and its signing key, so dnf checks the
+# package signature. The current release: the script uses nothing version specific.
+if command -v k6 >/dev/null; then
+  SKIP "k6 already installed ($(k6 version 2>/dev/null | head -n1))"
+else
+  "$PKG" install -y https://dl.k6.io/rpm/repo.rpm &&
+    "$PKG" install -y k6
+  VALIDATE $? "installing k6 ($(k6 version 2>/dev/null | head -n1))"
+fi
+
+# ---- 8. kubeconfig for the login user ------------------------------------------
+# The access entry may take a moment to be usable: retry 10 x 15 s.
+for i in $(seq 1 10); do
+  sudo -u "$USER_NAME" env PATH="$PATH" HOME="$USER_HOME" \
+    aws eks update-kubeconfig --region "$REGION" --name "$CLUSTER" && break
+  echo "update-kubeconfig attempt $i failed, retrying in 15 s"
+  sleep 15
+done
+[ -f "$USER_HOME/.kube/config" ]
+VALIDATE $? "kubeconfig for $USER_NAME"
+
+# ---- 9. Shell setup for the login user (once) ---------------------------------
+MARKER="# >>> expense-ws shell setup >>>"
+if grep -qF "$MARKER" "$USER_HOME/.bashrc" 2>/dev/null; then
+  SKIP "shell setup already in $USER_HOME/.bashrc"
+else
+  cat >>"$USER_HOME/.bashrc" <<EOF
+
+$MARKER
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+source <(helm completion bash)
+export AWS_REGION=$REGION
+# <<< expense-ws shell setup <<<
+EOF
+  VALIDATE $? "shell setup in $USER_HOME/.bashrc"
+fi
+
+# ---- 10. Lab variables ----------------------------------------------------------
+cat >/etc/profile.d/expense.sh <<'EOF'
+# Written by the expense-ws userdata (values from Terraform).
+case ":$PATH:" in *":/usr/local/bin:"*) ;; *) export PATH="/usr/local/bin:$PATH" ;; esac
+export CLUSTER_NAME="${cluster_name}"
+export AWS_REGION="${region}"
+export DOMAIN="${domain}"
+export TG_FRONTEND="${tg_frontend}"
+export TG_FRONTEND_API="${tg_frontend_api}"   # /api/* of the app host (Request journey: ALB /api)
+export TG_GRAFANA="${tg_grafana}"
+export TG_PROMETHEUS="${tg_prometheus}"
+export TG_ALERTMANAGER="${tg_alertmanager}"
+EOF
+VALIDATE $? "lab variables /etc/profile.d/expense.sh"
+
+# ---- 11. ws-check --------------------------------------------------------------
+cat >/usr/local/bin/ws-check <<'EOF'
+#!/bin/bash
+# Checks the workstation end to end. Non-zero exit on any failure.
+export PATH="/usr/local/bin:$PATH"
+FAIL=0
+run() {
+  echo "---- $*"
+  if "$@"; then echo "OK"; else echo "FAILED: $*"; FAIL=1; fi
+}
+run aws --version
+run kubectl version --client
+run helm version
+run promtool --version
+run amtool --version
+run bash -c 'lokitool --help >/dev/null 2>&1'
+run alloy --version
+run yq --version
+run k6 version
+echo "---- aws sts get-caller-identity"
+ID=$(aws sts get-caller-identity --query Arn --output text) && echo "$ID"
+if echo "$ID" | grep -q "assumed-role/${role_name}/"; then
+  echo "OK"
+else
+  echo "FAILED: identity must be ${role_name} (remove ~/.aws/credentials)"; FAIL=1
+fi
+run kubectl auth whoami
+run kubectl get nodes
+[ "$FAIL" -eq 0 ] && echo "ws-check: all good" || echo "ws-check: FAILED"
+exit "$FAIL"
+EOF
+chmod 0755 /usr/local/bin/ws-check
+VALIDATE $? "ws-check script"
+
+# ---- 12. motd ------------------------------------------------------------------
+MOTD="expense-ws: run ws-check. Lab variables: /etc/profile.d/expense.sh."
+if grep -qF "$MOTD" /etc/motd 2>/dev/null; then
+  SKIP "motd already set"
+else
+  echo "$MOTD" >>/etc/motd
+  VALIDATE $? "motd"
+fi
+
+cd / && rm -rf "$TMP"
+echo "==== workstation setup finished $(date -u +%FT%TZ)"
+sudo -u "$USER_NAME" env PATH="$PATH" HOME="$USER_HOME" /usr/local/bin/ws-check || true

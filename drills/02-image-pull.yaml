@@ -1,0 +1,17 @@
+# Drill 02: an image tag that does not exist -> ErrImagePull / ImagePullBackOff.
+# Expect: PodImagePullFailing in #expense-alerts after 2-3 min.
+# Look:   kubectl -n expense describe pod drill-02-image-pull   (Events: "manifest unknown" / "not found")
+# Undo:   kubectl delete -f drills/02-image-pull.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill-02-image-pull
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-02-image-pull }
+spec:
+  containers:
+    - name: app
+      image: joindevops/expense-backend:no-such-tag
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { memory: 32Mi }

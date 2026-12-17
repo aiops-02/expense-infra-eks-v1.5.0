@@ -1,0 +1,60 @@
+# ServiceMonitors of the logging pipeline: Prometheus scrapes Loki and Alloy like any other app.
+# Applied by Terraform (logging.tf). Owned by the platform team.
+#
+# Namespace monitoring: excluded from the namespace enforcement (kps values), like the platform's
+# other monitors. Label release: kps or Prometheus silently ignores them.
+# job label = the Service name: loki, alloy. Status -> Targets: serviceMonitor/monitoring/<name>/0.
+# Service names, labels and ports: from `helm template` of the pinned charts (monitoring/versions.md).
+
+# Loki (single binary): Service loki, port http-metrics (3100). The chart also creates
+# loki-headless (same pods, labelled prometheus.io/service-monitor: "false") and loki-memberlist
+# (no metrics port): both excluded, so the pod is scraped once.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: loki
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: loki
+    app.kubernetes.io/part-of: monitoring
+    release: kps # without it Prometheus silently ignores this object
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: loki
+      app.kubernetes.io/instance: loki
+      app.kubernetes.io/component: single-binary
+    matchExpressions:
+      - { key: prometheus.io/service-monitor, operator: NotIn, values: ["false"] }
+  namespaceSelector:
+    matchNames: [monitoring]
+  endpoints:
+    - port: http-metrics # Service port NAME, not number
+      path: /metrics
+      interval: 15s
+---
+# Alloy (DaemonSet): Service alloy, port http-metrics (12345). One target per Alloy pod = per node;
+# the relabeling adds the node name, so the dashboard can show "per node".
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: alloy
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: alloy
+    app.kubernetes.io/part-of: monitoring
+    release: kps
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: alloy
+      app.kubernetes.io/instance: alloy
+  namespaceSelector:
+    matchNames: [monitoring]
+  endpoints:
+    - port: http-metrics
+      path: /metrics
+      interval: 15s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node

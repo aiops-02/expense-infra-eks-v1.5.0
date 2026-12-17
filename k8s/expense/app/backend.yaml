@@ -1,0 +1,157 @@
+# Backend: Node.js API, 2 replicas. Connects to MySQL at host "mysql".
+# Applied by Terraform (k8s-expense.tf), after MySQL. Secret mysql-credentials: secrets.yaml.
+#
+# Logging (owned by the app team, since image eks-1.1.0): one JSON object per line on stdout
+# (pino). One line per finished request with level (text), request_id (= nginx's X-Request-ID),
+# route (= the metrics label), res.statusCode, responseTime (ms); a failed request carries its
+# error as err (err.code) in that same line. Health checks and /metrics are not logged.
+#
+# Tracing (owned by the app team, since image eks-1.2.0): the OpenTelemetry Node SDK, started before
+# the app (node --require ./src/tracing.js). It continues nginx's trace (traceparent header) and adds
+# one CLIENT span per MySQL query; configured ONLY by the OTEL_* variables below. Every log line inside
+# a request carries trace_id/span_id; the request line also has db_ms, db_wait_ms (pool wait) and
+# db_queries. /metrics (OpenMetrics) carries exemplars: trace ids on the latency buckets. Responses
+# carry Server-Timing (dbwait, db, app) for DevTools.
+# Since image eks-1.2.1: manual spans password.hash (sign-up) and password.verify (sign-in) around
+# bcrypt, which auto-instrumentation doesn't know: its time was a gap in the trace (drill D20).
+# The tag below must match the last backend row of monitoring/versions.md (scripts/check.sh).
+
+# Two ports: http (the API, used by nginx) and metrics (Prometheus, separate server).
+# Port NAME "metrics": the ServiceMonitor backend finds it by this name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: expense
+spec:
+  selector:
+    app.kubernetes.io/name: backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: metrics
+      port: 9101
+      targetPort: metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: expense
+spec:
+  replicas: 2
+  # Selectors are immutable: match on the name label only.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backend
+        app.kubernetes.io/part-of: expense
+    spec:
+      containers:
+        - name: backend
+          image: joindevops/expense-backend:eks-1.2.1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9101
+          env:
+            - name: PORT
+              value: "8080"
+            - name: METRICS_PORT
+              value: "9101"
+            - name: APP_REF          # the deployed ref: expense_backend_build_info, `version` in every log line
+              value: "eks-1.2.1"
+            - name: LOG_LEVEL        # info: no debug lines in the cluster (Alloy drops them anyway)
+              value: "info"
+            - name: DB_HOST          # the headless Service in mysql.yaml
+              value: "mysql"
+            - name: DB_NAME
+              value: "expense"
+            # The pool (Changes 01): the image's defaults, written out so drill D06 can change them
+            # (kubectl set env) and `terraform apply` puts them back.
+            - name: DB_POOL_SIZE         # connections per backend pod (2 pods = up to 20 at MySQL, max_connections 50)
+              value: "10"
+            - name: DB_POOL_QUEUE_LIMIT  # 0 = requests wait for a connection without limit
+              value: "0"
+            # Drill endpoints (/api/debug/slow-query, n-plus-one, leak, release, cpu, error): OFF.
+            # A drill turns them on with kubectl set env ... =true (drills/db/debug-endpoints.sh); nginx
+            # blocks /api/debug/ in any letter case anyway, and each route needs X-Debug-Token.
+            - name: ENABLE_DEBUG_ENDPOINTS
+              value: "false"
+            # The older fault-injection API (/api/debug/latency, errors, db, reset, state; needs DEBUG_TOKEN).
+            # Off; written out so both debug switches are visible here. Same nginx block.
+            - name: ENABLE_DEBUG_API
+              value: "false"
+            # ---- Tracing: standard OpenTelemetry variables only (the SDK reads them itself).
+            - name: OTEL_SERVICE_NAME
+              value: expense-backend
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT   # the Alloy on this node (Service alloy, internalTrafficPolicy: Local)
+              value: http://alloy.monitoring.svc.cluster.local:4317
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: grpc
+            - name: OTEL_TRACES_SAMPLER           # follow nginx's decision (the traceparent's sampled flag)
+              value: parentbased_always_on
+            - name: OTEL_METRICS_EXPORTER         # metrics stay prom-client (/metrics on 9101)
+              value: none
+            - name: OTEL_LOGS_EXPORTER            # logs stay JSON on stdout (pino -> Alloy -> Loki)
+              value: none
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "deployment.environment=lab,service.version=eks-1.2.1,service.namespace=expense"
+            # From Secret mysql-credentials. The backend exits at start if one is
+            # missing, or if JWT_SECRET is shorter than 32 characters (DEBUG_TOKEN: 8, when a
+            # debug switch is on).
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_PASSWORD
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_USER
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: JWT_SECRET
+            - name: DEBUG_TOKEN       # X-Debug-Token for every /api/debug/* route
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DEBUG_TOKEN
+          # Readiness: 200 only if MySQL answers SELECT 1 within 1 s. Not Ready =
+          # removed from the Service, so nginx never sends traffic to a pod without a DB.
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          # Liveness: no DB call, so a MySQL outage never restarts the backend pods.
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

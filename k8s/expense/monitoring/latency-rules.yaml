@@ -1,0 +1,45 @@
+# PrometheusRule latency-rules: MySQL's OWN time per statement, the expense team's side of a slow
+# database call. Applied by Terraform (k8s-expense.tf).
+#
+# Server time = parse + execute + lock wait inside MySQL, without the network
+# (mysqld-exporter, performance_schema statement digests: k8s/expense/app/mysql.yaml).
+# If THIS is high, the queries themselves are slow: a missing index (drill D03), a lock (T5, D04),
+# a cold buffer pool (D13). Owned by the app team: their schema, their queries.
+# The other half, "the path to MySQL got slower", is the platform's alert DBNetworkGapHigh
+# (k8s/platform/rules/latency-ownership.yaml).
+#
+# Average = sum / count over the same 5 minutes (averages can be subtracted and compared across
+# sources; percentiles can't). schema="expense" = the app's database (DB_NAME in backend.yaml).
+# The Operator adds namespace="expense" to every selector and alert (enforced namespace label).
+#
+# Test: monitoring/tests/expense-rules-test.yml (README, "Tests").
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: latency-rules
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: latency-rules
+    app.kubernetes.io/part-of: expense
+    release: kps # without it Prometheus silently ignores these rules
+spec:
+  groups:
+    - name: expense_latency
+      rules:
+        # 50 ms per statement on tables this small = a scan, a lock or a cold cache.
+        - alert: BackendDBTimeHigh
+          expr: |
+            (
+              sum(rate(mysql_perf_schema_events_statements_seconds_total{job="mysql", schema="expense"}[2m]))
+              /
+              sum(rate(mysql_perf_schema_events_statements_total{job="mysql", schema="expense"}[2m]))
+            ) > 0.050
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "MySQL spends {{ $value | humanizeDuration }} per statement (schema expense)"
+            description: "The queries themselves got slow inside MySQL (not the network: compare DBNetworkGapHigh). Find the statement: Expense / MySQL -> Statements by server time; then the slow log (logql below) and EXPLAIN it in `drills/db/mysql-shell.sh`. Locks: `SELECT * FROM performance_schema.data_lock_waits;`"
+            dashboard: /d/expense-journey
+            logql: '{namespace="expense", container="slow-log"} |= "Query_time" !~ "User@Host: exporter" !~ "throttle:"'
+            traceql: '{ resource.service.name = "expense-backend" && span.db.system.name = "mysql" && duration > 50ms }'

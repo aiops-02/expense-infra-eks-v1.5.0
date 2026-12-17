@@ -1,0 +1,24 @@
+# The namespaces Terraform creates (k8s-platform.tf, step 1). Applied by Terraform: do not kubectl apply.
+#
+# Ownership: a namespace's owner is its label `team`. kube-state-metrics exports it
+# (kps values: metricLabelsAllowlist namespaces=[team]) and the recording rule
+# namespace:team:info (k8s/platform/rules/pod-health.yaml) turns it into the `team`
+# label on every pod-health alert, so each alert reaches the team that owns the namespace.
+#   monitoring   -> platform  (kube-system gets team: platform from k8s-platform.tf)
+#   expense      -> expense
+#   no label     -> unowned: alerts go to the platform, NamespaceWithoutOwner fires
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    app.kubernetes.io/part-of: monitoring
+    team: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: expense
+  labels:
+    app.kubernetes.io/part-of: expense
+    team: expense

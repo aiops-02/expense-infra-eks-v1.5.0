@@ -1,0 +1,25 @@
+# Undo seed.yaml: deletes drill-user and (ON DELETE CASCADE) its expenses.
+#   kubectl -n expense delete job drill-db-seed --ignore-not-found && kubectl apply -f drills/db/unseed.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: drill-db-unseed
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-db-unseed }
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels: { drill: "true", app.kubernetes.io/name: drill-db-unseed }
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: unseed
+          image: mysql:8.4.13
+          command: ["sh", "-c"]
+          args:
+            - MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h mysql -uroot expense -e "DELETE FROM users WHERE email = 'drill-user@lab.local'; SELECT ROW_COUNT() AS users_deleted;"
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: mysql-credentials, key: MYSQL_ROOT_PASSWORD } }
+          resources: { requests: { cpu: 10m, memory: 64Mi }, limits: { memory: 128Mi } }

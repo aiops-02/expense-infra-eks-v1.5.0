@@ -1,0 +1,79 @@
+# The expense team's own alert routing: where ITS alerts go. Applied by Terraform
+# (k8s-expense.tf, templatefile: alert_email_expense, alert_email_from, domain from terraform.tfvars).
+#
+# The platform's root config (kps values) never lists this channel. The Operator merges
+# this object into the generated Alertmanager config:
+#   - only for alerts with namespace="expense" (alertmanagerConfigMatcherStrategy OnNamespace)
+#   - as a route IN FRONT of the root routes, with continue: true; the root's
+#     team =~ ".+", team != "platform" route then stops the alert there (receiver null),
+#     so the platform is not paged for it.
+# Receiver names in the generated config: expense/expense-alerting/<name>.
+# Log alerts (Loki ruler, k8s/expense/monitoring/loki-rules.yaml) arrive here the same way; their
+# annotation `logql` (the query to paste into Explore) is printed when present; so are `traceql`
+# (Explore -> Tempo) and `dashboard` (a Grafana path, printed as https://grafana.<domain>/d/...).
+# Secret alerting-secrets (keys slack-webhook-url, smtp-password): Terraform, from terraform.tfvars.
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: AlertmanagerConfig
+metadata:
+  name: expense-alerting
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: expense-alerting
+    app.kubernetes.io/part-of: expense
+    release: kps # alertmanagerConfigSelector (kps values)
+spec:
+  route:
+    receiver: expense-slack
+    groupBy: [alertname, namespace]
+    # Class values (README "Class timing vs production timing"); production: groupWait 30s, groupInterval 5m.
+    groupWait: 10s
+    groupInterval: 1m
+    repeatInterval: 4h
+    routes:
+      - matchers:
+          - { name: severity, value: critical, matchType: "=" }
+        receiver: expense-critical
+  receivers:
+    - name: expense-slack
+      slackConfigs:
+        - apiURL: { name: alerting-secrets, key: slack-webhook-url }
+          channel: "#expense-alerts"
+          sendResolved: true
+          title: '[{{ .Status | toUpper }}] [expense] {{ .CommonLabels.alertname }}'
+          text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ .Annotations.description }}{{ "\n" }}{{ if .Annotations.logql }}LogQL (Grafana -> Explore -> Loki): {{ .Annotations.logql }}{{ "\n" }}{{ end }}{{ if .Annotations.traceql }}TraceQL (Grafana -> Explore -> Tempo): {{ .Annotations.traceql }}{{ "\n" }}{{ end }}{{ if .Annotations.dashboard }}Dashboard: https://grafana.${domain}{{ .Annotations.dashboard }}{{ "\n" }}{{ end }}{{ end }}'
+    - name: expense-critical
+      slackConfigs:
+        - apiURL: { name: alerting-secrets, key: slack-webhook-url }
+          channel: "#expense-alerts"
+          sendResolved: true
+          title: '[{{ .Status | toUpper }}] [expense] {{ .CommonLabels.alertname }}'
+          text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ .Annotations.description }}{{ "\n" }}{{ if .Annotations.logql }}LogQL (Grafana -> Explore -> Loki): {{ .Annotations.logql }}{{ "\n" }}{{ end }}{{ if .Annotations.traceql }}TraceQL (Grafana -> Explore -> Tempo): {{ .Annotations.traceql }}{{ "\n" }}{{ end }}{{ if .Annotations.dashboard }}Dashboard: https://grafana.${domain}{{ .Annotations.dashboard }}{{ "\n" }}{{ end }}{{ end }}'
+      emailConfigs:
+        # Sent through Gmail: from = the Gmail account whose app password is smtp-password; it also logs in.
+        - to: ${alert_email_expense}
+          from: ${alert_email_from}
+          smarthost: smtp.gmail.com:587
+          authUsername: ${alert_email_from}
+          authPassword: { name: alerting-secrets, key: smtp-password }
+          sendResolved: true
+  # Inhibition: while the CAUSE fires, its EFFECTS stay quiet (they are still visible in Alertmanager
+  # and Grafana, just not sent). The Operator adds namespace="expense" to both sides (OnNamespace),
+  # so these never mute another team's alerts. equal: [namespace] = same namespace on both sides.
+  # Check: scripts/check.sh (amtool, emulated merge); live: Alertmanager UI -> the effect shows "inhibited".
+  inhibitRules:
+    # MySQL is down or just restarted: the backend can't reach it, requests fail, the probe and the
+    # readiness checks fail. One page (MySQLDown / MySQLRestarted) instead of eight. Drills 08, D14.
+    - sourceMatch:
+        - { name: alertname, value: "MySQLDown|MySQLRestarted", matchType: "=~" }
+      targetMatch:
+        - name: alertname
+          value: "BackendCannotReachMySQL|BackendErrorLogsHigh|BackendDBErrors|BackendDBPoolExhausted|BackendDBPoolWaitHigh|FrontendServing5xx|ProbeFailed|PodNotReady"
+          matchType: "=~"
+      equal: [namespace]
+    # MySQL is full (max_connections): "almost full" and the backend's ER_CON_COUNT_ERROR are the
+    # same story. Drill D01.
+    - sourceMatch:
+        - { name: alertname, value: MySQLConnectionsRefused, matchType: "=" }
+      targetMatch:
+        - { name: alertname, value: "MySQLConnectionsNearLimit|BackendDBErrors", matchType: "=~" }
+      equal: [namespace]

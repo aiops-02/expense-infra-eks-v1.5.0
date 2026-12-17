@@ -1,0 +1,702 @@
+{
+  "uid": "expense-logs",
+  "title": "Expense / Logs",
+  "description": "The expense team's logs (Loki). Alerts: k8s/expense/monitoring/loki-rules.yaml.",
+  "tags": [
+    "expense",
+    "logs",
+    "course"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "container",
+        "label": "container",
+        "type": "query",
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "query": {
+          "type": 1,
+          "label": "container",
+          "stream": "{namespace=\"expense\"}",
+          "refId": "container-var"
+        },
+        "definition": "label_values({namespace=\"expense\"}, container)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "name": "pod",
+        "label": "pod",
+        "type": "query",
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "query": {
+          "type": 1,
+          "label": "pod",
+          "stream": "{namespace=\"expense\", container=~\"$container\"}",
+          "refId": "pod-var"
+        },
+        "definition": "label_values({namespace=\"expense\", container=~\"$container\"}, pod)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "name": "request_id",
+        "label": "request_id",
+        "type": "textbox",
+        "query": "paste-a-request_id",
+        "current": {
+          "selected": false,
+          "text": "paste-a-request_id",
+          "value": "paste-a-request_id"
+        },
+        "hide": 0
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "logs",
+      "title": "Live logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Every line of the expense pods (filters: container, pod). Frontend: JSON access lines + plain nginx error lines; backend: JSON (pino, one line per request). Labels: namespace, pod, container, app, node, team, cluster; level and stream are structured metadata. Log details: the TraceID link (Loki derived field) opens the line's trace in Tempo.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 11
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A",
+          "expr": "{namespace=\"expense\", container=~\"$container\", pod=~\"$pod\"}",
+          "queryType": "range"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "prettifyLogMessage": false
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Error lines / min by container",
+      "description": "level=\"error\" (structured metadata from Alloy: the backend's JSON level field, the nginx error log) and real frontend 5xx answers (JSON status field).",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 11,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (container) (count_over_time({namespace=\"expense\", container=~\"$container\", pod=~\"$pod\"} | level=\"error\" [1m]))",
+          "legendFormat": "{{container}} level=error",
+          "queryType": "range",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A"
+        },
+        {
+          "expr": "sum(count_over_time({namespace=\"expense\", container=\"frontend\", pod=~\"$pod\"} | json | __error__=\"\" | status >= 500 [1m]))",
+          "legendFormat": "frontend 5xx",
+          "queryType": "range",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1m"
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Frontend requests / min by status class",
+      "description": "From the JSON access log: | json reads the status field; lines | json can't parse (the nginx error log) are skipped with __error__=\"\". Probes are not logged (nginx if=$loggable).",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 11,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (status_class) (count_over_time({namespace=\"expense\", container=\"frontend\", pod=~\"$pod\"} | json | __error__=\"\" | label_format status_class=`{{ substr 0 1 .status }}xx` [1m]))",
+          "legendFormat": "{{status_class}}",
+          "queryType": "range",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1m"
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Backend errors / min by route",
+      "description": "Backend requests that ended in a 5xx (level=\"error\": one line per failed request), by route. route is the route template, the same value as the route label of http_requests_total (unmatched = no route). Alert BackendErrorLogsHigh.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (route) (count_over_time({namespace=\"expense\", container=\"backend\", pod=~\"$pod\"} | level=\"error\" | json [1m]))",
+          "legendFormat": "{{route}}",
+          "queryType": "range",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1m"
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "MySQL errors / min by err_code (backend)",
+      "description": "Backend requests that failed to reach MySQL, by the JSON field err.code (err_code after | json): ENOTFOUND (MySQL scaled to 0: the headless Service has no address), ECONNREFUSED, ETIMEDOUT, PROTOCOL_CONNECTION_LOST. Alert BackendCannotReachMySQL (drill L6).",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 19,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (err_code) (count_over_time({namespace=\"expense\", container=\"backend\", pod=~\"$pod\"} | json | err_code=~\"ENOTFOUND|ECONNREFUSED|ETIMEDOUT|PROTOCOL_CONNECTION_LOST\" [1m]))",
+          "legendFormat": "{{err_code}}",
+          "queryType": "range",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1m"
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Slowest backend requests (> 300 ms)",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Backend requests slower than 300 ms (responseTime, milliseconds; 0.3 s is the latency SLO threshold). request_id finds the same request in the frontend's log (panel \"Follow one request\"). trace_id opens the request's trace in Tempo.",
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A",
+          "expr": "{namespace=\"expense\", container=\"backend\", pod=~\"$pod\"} | json | responseTime > 300 | keep pod, route, req_method, req_url, res_statusCode, responseTime, request_id, trace_id",
+          "queryType": "range",
+          "maxLines": 200
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              {
+                "targetField": "responseTime",
+                "destinationType": "number"
+              }
+            ],
+            "fields": {}
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "includeByName": {
+              "Time": true,
+              "responseTime": true,
+              "res_statusCode": true,
+              "req_method": true,
+              "route": true,
+              "req_url": true,
+              "request_id": true,
+              "pod": true,
+              "trace_id": true
+            },
+            "indexByName": {
+              "Time": 0,
+              "responseTime": 1,
+              "res_statusCode": 2,
+              "req_method": 3,
+              "route": 4,
+              "req_url": 5,
+              "request_id": 6,
+              "pod": 7,
+              "trace_id": 8
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "responseTime",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "trace_id"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Trace",
+                    "url": "/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22${__value.raw}%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-1h%22%2C%22to%22%3A%22now%22%7D%7D%7D",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Slowest frontend requests (> 0.5 s)",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Frontend requests that took longer than 0.5 s (request_time, seconds, a JSON number). upstream_response_time = the backend's share. trace_id opens the request's trace in Tempo.",
+      "gridPos": {
+        "x": 12,
+        "y": 27,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A",
+          "expr": "{namespace=\"expense\", container=\"frontend\", pod=~\"$pod\"} | json | __error__=\"\" | request_time > 0.5 | keep pod, request_time, upstream_response_time, status, method, uri, request_id, trace_id",
+          "queryType": "range",
+          "maxLines": 200
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              {
+                "targetField": "request_time",
+                "destinationType": "number"
+              }
+            ],
+            "fields": {}
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "includeByName": {
+              "Time": true,
+              "request_time": true,
+              "upstream_response_time": true,
+              "status": true,
+              "method": true,
+              "uri": true,
+              "request_id": true,
+              "pod": true,
+              "trace_id": true
+            },
+            "indexByName": {
+              "Time": 0,
+              "request_time": 1,
+              "upstream_response_time": 2,
+              "status": 3,
+              "method": 4,
+              "uri": 5,
+              "request_id": 6,
+              "pod": 7,
+              "trace_id": 8
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "request_time",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "trace_id"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Trace",
+                    "url": "/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22${__value.raw}%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-1h%22%2C%22to%22%3A%22now%22%7D%7D%7D",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 9,
+      "type": "logs",
+      "title": "Follow one request (request_id)",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Paste a request_id into the request_id box at the top: the frontend's access-log line and the backend's line of the same request (nginx sends its request_id to the backend as X-Request-ID). Drill L9. Log details: the TraceID link (Loki derived field) opens the line's trace in Tempo.",
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A",
+          "expr": "{namespace=\"expense\"} |= \"$request_id\"",
+          "queryType": "range"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Ascending",
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "prettifyLogMessage": false
+      }
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Noisiest streams (bytes, 5m)",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Which pod/container writes the most. A stream above per_stream_rate_limit (1MB/s) is refused by Loki (drill L4, alert LokiRejectingLogs).",
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A",
+          "expr": "topk(10, sum by (pod, container) (bytes_over_time({namespace=\"expense\"}[5m])))",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "reduce",
+          "options": {
+            "reducers": [
+              "lastNotNull"
+            ],
+            "mode": "seriesToRows"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Last *",
+            "desc": true
+          }
+        ]
+      }
+    }
+  ]
+}

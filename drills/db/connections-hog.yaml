@@ -1,0 +1,30 @@
+# D01: a pod that holds 15 IDLE MySQL sessions (command Sleep) as the app user.
+# Each mysql client waits on its stdin (sleep | mysql): connected, doing nothing.
+# With max_connections lowered to 10, MySQL is full; the backend's new connections get
+# ER_CON_COUNT_ERROR. (MySQL keeps one extra connection for an admin: drills/db/mysql-shell.sh still works.)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill-d01-connections-hog
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-d01-connections-hog }
+spec:
+  restartPolicy: Never
+  containers:
+    - name: hog
+      image: mysql:8.4.13
+      command: ["sh", "-c"]
+      args:
+        - |
+          export MYSQL_PWD="$DB_PASSWORD"
+          for i in $(seq 1 15); do
+            (sleep 3600 | mysql -h mysql -u"$DB_USER" expense) &
+          done
+          echo "opened 15 sessions (some may fail: Too many connections)"
+          wait
+      env:
+        - name: DB_USER
+          valueFrom: { secretKeyRef: { name: mysql-credentials, key: DB_USER } }
+        - name: DB_PASSWORD
+          valueFrom: { secretKeyRef: { name: mysql-credentials, key: DB_PASSWORD } }
+      resources: { requests: { cpu: 10m, memory: 64Mi }, limits: { memory: 256Mi } }

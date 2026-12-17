@@ -1,0 +1,260 @@
+# PrometheusRule pod-health: generic pod / workload health for EVERY namespace, written once by
+# the platform team. Applied by Terraform (k8s-platform.tf). Lab-fast `for:` values; production would use longer.
+#
+# Generic: no namespace filter. Namespace monitoring is excluded from the enforced namespace
+# label (kps values), so these rules see every namespace with its real `namespace` label.
+# Each alert carries:
+#   namespace  from kube-state-metrics
+#   team       the owner of the namespace (its label `team`), joined from namespace:team:info;
+#              no label = no team = the platform gets it
+#   node       where the pod runs, joined from kube_pod_info (pod-level alerts only)
+# Joins are written AFTER the comparison and multiply by 1, so values and thresholds don't change:
+#   TEAM = * on (namespace) group_left (team) namespace:team:info
+#   NODE = * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+# Routing: alertname + team -> the team's AlertmanagerConfig (e.g. #expense-alerts);
+# no team -> root route -> #platform-alerts (kps values).
+#
+# PVCAlmostFull (v1.4.0): disk is generic too; the namespace's team gets it (drill D16).
+#
+# Test: monitoring/tests/pod-health-test.yml (README, "Tests").
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: pod-health
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: pod-health
+    app.kubernetes.io/part-of: monitoring
+    release: kps # without it Prometheus silently ignores these rules
+spec:
+  groups:
+    - name: ownership
+      rules:
+        # One series per namespace, value 1. A namespace without the label gets team="",
+        # which Prometheus drops: no team label = owned by nobody = platform.
+        - record: namespace:team:info
+          expr: max by (namespace, team) (label_replace(kube_namespace_labels, "team", "$1", "label_team", "(.*)"))
+
+    - name: pod_health
+      rules:
+        - alert: PodCrashLooping
+          expr: |
+            (max by (namespace, pod, container) (max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m])) >= 1)
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} is crash-looping"
+            description: "Container {{ $labels.container }} keeps exiting and Kubernetes restarts it with a growing back-off (CrashLoopBackOff). Its last output says why: `kubectl -n {{ $labels.namespace }} logs {{ $labels.pod }} -c {{ $labels.container }} --previous`"
+
+        - alert: PodImagePullFailing
+          expr: |
+            (max by (namespace, pod, container) (max_over_time(kube_pod_container_status_waiting_reason{reason=~"ErrImagePull|ImagePullBackOff|InvalidImageName"}[5m])) >= 1)
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} cannot pull its image"
+            description: "The image of {{ $labels.container }} cannot be pulled (wrong name or tag, private registry, or registry down). The Events show the exact error: `kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }}`"
+
+        - alert: PodContainerConfigError
+          expr: |
+            (max by (namespace, pod, container) (max_over_time(kube_pod_container_status_waiting_reason{reason=~"CreateContainerConfigError|CreateContainerError"}[5m])) >= 1)
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} cannot be created"
+            description: "Kubernetes cannot build the container {{ $labels.container }}: usually a missing Secret/ConfigMap or a missing key in one. The Events name it: `kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }}`"
+
+        - alert: PodOOMKilled
+          expr: |
+            ((max by (namespace, pod, container) (kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}) == 1)
+              and on (namespace, pod, container)
+              (sum by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total[10m])) > 0))
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          for: 0m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} was OOMKilled"
+            description: "Container {{ $labels.container }} hit its memory limit and was killed in the last 10 minutes. Raise the limit or find the leak: `kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }}` (Last State: OOMKilled)"
+
+        - alert: PodRestartingOften
+          expr: |
+            (sum by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total[15m])) > 3)
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          for: 0m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} restarted {{ $value | printf \"%.0f\" }} times in 15 minutes"
+            description: "Container {{ $labels.container }} restarts again and again (crash, failed liveness probe or OOM). Why it stopped last time: `kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }}`"
+
+        - alert: PodNotReady
+          expr: |
+            ((sum by (namespace, pod) (kube_pod_status_ready{condition="false"}) == 1)
+              unless on (namespace, pod)
+              (sum by (namespace, pod) (kube_pod_status_phase{phase=~"Succeeded|Failed"}) == 1))
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          # class value; production: for: 3m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} is not ready"
+            description: "The pod runs but its readiness probe fails (or a container is not started), so its Service sends it no traffic. Which probe and why: `kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }}`"
+
+        - alert: PodUnschedulable
+          expr: |
+            (max by (namespace, pod) (kube_pod_status_unschedulable) == 1)
+            * on (namespace) group_left (team) namespace:team:info
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} cannot be scheduled"
+            description: "No node can take the pod: too large a CPU/memory request, an unbound PVC, or a selector/taint mismatch. The scheduler's reason is in the Events: `kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }}`"
+
+        - alert: ContainerMemoryNearLimit
+          expr: |
+            (sum by (namespace, pod, container) (container_memory_working_set_bytes{container!=""})
+              / on (namespace, pod, container)
+              sum by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"})
+              > 0.9)
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} uses {{ $value | humanizePercentage }} of its memory limit"
+            description: "Working set of {{ $labels.container }} has been above 90 % of its memory limit for a minute. An OOMKill is likely next: `kubectl -n {{ $labels.namespace }} top pod {{ $labels.pod }} --containers`"
+
+        - alert: ContainerCPUThrottled
+          expr: |
+            (sum by (namespace, pod, container) (rate(container_cpu_cfs_throttled_periods_total{container!=""}[2m]))
+              / sum by (namespace, pod, container) (rate(container_cpu_cfs_periods_total{container!=""}[2m]))
+              > 0.5)
+            * on (namespace) group_left (team) namespace:team:info
+            * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info)
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} is CPU-throttled {{ $value | humanizePercentage }} of the time"
+            description: "Container {{ $labels.container }} wants more CPU than its limit allows, so it is paused in more than half of the scheduling periods (slow responses). Compare usage and limit: `kubectl -n {{ $labels.namespace }} top pod {{ $labels.pod }} --containers`"
+
+        - alert: DeploymentReplicasMismatch
+          expr: |
+            (max by (namespace, deployment) (kube_deployment_spec_replicas) > max by (namespace, deployment) (kube_deployment_status_replicas_available))
+            * on (namespace) group_left (team) namespace:team:info
+          # class value; production: for: 3m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.deployment }} has fewer available replicas than desired"
+            description: "Deployment {{ $labels.deployment }} wants more replicas than are available. The pod-level alerts usually say why: `kubectl -n {{ $labels.namespace }} get deploy,rs,pods -o wide`"
+
+        # kps's KubeDeploymentReplicasMismatch is silent when someone scales to 0 on purpose:
+        # spec 0 = available 0. Only this alert, BackendDown (up) and the blackbox probe notice.
+        - alert: DeploymentScaledToZero
+          expr: |
+            (max by (namespace, deployment) (kube_deployment_spec_replicas) == 0)
+            * on (namespace) group_left (team) namespace:team:info
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.deployment }} is scaled to 0"
+            description: "Deployment {{ $labels.deployment }} has 0 desired replicas: nothing serves it. Who changed it and when: `kubectl -n {{ $labels.namespace }} describe deploy {{ $labels.deployment }}`"
+
+        - alert: StatefulSetReplicasMismatch
+          expr: |
+            (max by (namespace, statefulset) (kube_statefulset_replicas) > max by (namespace, statefulset) (kube_statefulset_status_replicas_ready))
+            * on (namespace) group_left (team) namespace:team:info
+          # class value; production: for: 3m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.statefulset }} has fewer ready replicas than desired"
+            description: "StatefulSet {{ $labels.statefulset }} wants more replicas than are ready: `kubectl -n {{ $labels.namespace }} get statefulset,pods,pvc -o wide`"
+
+        - alert: StatefulSetScaledToZero
+          expr: |
+            (max by (namespace, statefulset) (kube_statefulset_replicas) == 0)
+            * on (namespace) group_left (team) namespace:team:info
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.statefulset }} is scaled to 0"
+            description: "StatefulSet {{ $labels.statefulset }} has 0 desired replicas: its data is still on the PVC, but nothing serves it: `kubectl -n {{ $labels.namespace }} describe statefulset {{ $labels.statefulset }}`"
+
+        - alert: JobFailed
+          expr: |
+            (max by (namespace, job_name) (kube_job_status_failed) > 0)
+            * on (namespace) group_left (team) namespace:team:info
+          for: 0m
+          labels: { severity: warning }
+          annotations:
+            summary: "Job {{ $labels.namespace }}/{{ $labels.job_name }} failed"
+            description: "Job {{ $labels.job_name }} has failed pods. Their output: `kubectl -n {{ $labels.namespace }} logs job/{{ $labels.job_name }}`"
+
+        - alert: PVCPending
+          expr: |
+            (max by (namespace, persistentvolumeclaim) (kube_persistentvolumeclaim_status_phase{phase="Pending"}) == 1)
+            * on (namespace) group_left (team) namespace:team:info
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} is Pending"
+            description: "No volume is bound to PVC {{ $labels.persistentvolumeclaim }} (wrong StorageClass, or no pod uses it yet with WaitForFirstConsumer): `kubectl -n {{ $labels.namespace }} describe pvc {{ $labels.persistentvolumeclaim }}`"
+
+        # kps's KubePersistentVolumeFillingUp waits for an hour and goes to the platform; this one is
+        # lab-fast and goes to the team that owns the namespace (who owns the data owns the disk).
+        # kubelet_volume_stats_*: the kubelet's view of mounted volumes (kps scrapes the kubelet).
+        - alert: PVCAlmostFull
+          expr: |
+            (max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes)
+              / max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes)
+              > 0.85)
+            * on (namespace) group_left (team) namespace:team:info
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning }
+          annotations:
+            summary: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} is {{ $value | humanizePercentage }} full"
+            description: "The volume of {{ $labels.persistentvolumeclaim }} is over 85 % full; at 100 % the app (MySQL: every write) fails. What uses the space: `kubectl -n {{ $labels.namespace }} exec <pod> -- df -h` and `du -sh` in the mount. Grow it (gp3 allows expansion: edit the PVC's storage request) or delete data."
+
+    - name: platform
+      rules:
+        - alert: NodeNotReady
+          expr: max by (node) (kube_node_status_condition{condition="Ready", status="true"}) == 0
+          for: 1m
+          labels: { severity: critical, team: platform }
+          annotations:
+            summary: "Node {{ $labels.node }} is not Ready"
+            description: "The kubelet on {{ $labels.node }} stopped reporting Ready: its pods are being moved away. What the node says: `kubectl describe node {{ $labels.node }}`; what ran on it: `kubectl get pods -A -o wide --field-selector spec.nodeName={{ $labels.node }}`"
+
+        - alert: ClusterWideImpact
+          expr: count(count by (namespace) (ALERTS{alertstate="firing", alertname=~"PodCrashLooping|PodImagePullFailing|PodContainerConfigError|PodNotReady|PodUnschedulable"})) >= 3
+          for: 1m
+          labels: { severity: critical, team: platform }
+          annotations:
+            summary: "Pod failures in {{ $value }} namespaces at once: likely a shared cause (node, registry, DNS, quota)"
+            description: "Pod-health alerts fire in {{ $value }} namespaces at the same time. Each team sees its own; look for the common cause: `kubectl get pods -A -o wide | grep -v -E 'Running|Completed'`"
+
+        - alert: NamespaceWithoutOwner
+          expr: |
+            (max by (namespace) (kube_namespace_status_phase{phase="Active", namespace!~"kube-.*|default"}) == 1)
+            unless on (namespace) (namespace:team:info{team!=""})
+          for: 1m
+          labels: { severity: warning, team: platform }
+          annotations:
+            summary: "Namespace {{ $labels.namespace }} has no owner (label team)"
+            description: "Alerts from {{ $labels.namespace }} go to the platform team because nobody owns it. Give it an owner: `kubectl label namespace {{ $labels.namespace }} team=<team>`"

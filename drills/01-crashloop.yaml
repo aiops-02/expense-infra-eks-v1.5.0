@@ -1,0 +1,28 @@
+# Drill 01: a container that exits at start -> CrashLoopBackOff.
+# Expect: PodCrashLooping in #expense-alerts after 2-3 min (later also DeploymentReplicasMismatch:
+#         0 of 1 replicas available). PodNotReady is inhibited (same pod, root cause known).
+# Look:   Grafana Platform / Pod health, "Containers waiting, by reason"
+#         kubectl -n expense logs deploy/drill-01-crashloop --previous
+# Undo:   kubectl delete -f drills/01-crashloop.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drill-01-crashloop
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-01-crashloop }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: drill-01-crashloop }
+  template:
+    metadata:
+      labels: { drill: "true", app.kubernetes.io/name: drill-01-crashloop }
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          # Starts, can't find its config, exits 1: Kubernetes restarts it with a growing back-off.
+          command: ["sh", "-c", "echo starting; sleep 5; echo \"FATAL: DB_URL not set\"; exit 1"]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 32Mi }

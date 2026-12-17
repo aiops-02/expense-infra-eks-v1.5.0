@@ -1,0 +1,24 @@
+# Drill 09: a Job whose command fails; one retry (backoffLimit: 1), then the Job is Failed.
+# Expect: JobFailed in #expense-alerts after ~1 min.
+# Look:   kubectl -n expense get job drill-09-job-failed ; kubectl -n expense logs job/drill-09-job-failed
+# Undo:   kubectl delete -f drills/09-job-failed.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: drill-09-job-failed
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-09-job-failed }
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels: { drill: "true", app.kubernetes.io/name: drill-09-job-failed }
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: busybox:1.36
+          command: ["sh", "-c", "echo running migration; sleep 3; echo 'ERROR: table expenses already exists'; exit 1"]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 32Mi }

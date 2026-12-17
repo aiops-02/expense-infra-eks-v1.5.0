@@ -1,0 +1,58 @@
+# PrometheusRule latency-ownership: WHO owns the slow part of a database call? Owned by the platform team.
+# Applied by Terraform (tracing.tf).
+#
+# One database call, two clocks:
+#   client  the backend's mysql2 query time   db_query_duration_seconds      (backend /metrics)
+#   server  MySQL's own time per statement     mysql_perf_schema_events_statements_seconds_total
+#                                              (mysqld-exporter, performance_schema, schema="expense")
+# client - server = the path between them: network, TCP, the node, kube-proxy. Not the app team's
+# queries and not MySQL. That is why this alert is the PLATFORM's (the app team's own alert,
+# BackendDBTimeHigh, watches the server side: k8s/expense/monitoring/latency-rules.yaml).
+#
+# Averages, not percentiles: averages can be subtracted, percentiles can't (sum/count on both sides).
+# The client side counts the app's queries only, the server side every statement in the schema
+# (the same queries in this lab). Pool wait is NOT in db_query_duration_seconds (it is
+# db_pool_acquire_seconds), so a full pool doesn't fire this.
+#
+# namespace: monitoring is set on purpose (as in tracing-pipeline.yaml): with namespace="expense"
+# the alert would also match the expense team's AlertmanagerConfig.
+#
+# Test: monitoring/tests/latency-ownership-test.yml (README, "Tests").
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: latency-ownership
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: latency-ownership
+    app.kubernetes.io/part-of: monitoring
+    release: kps # without it Prometheus silently ignores these rules
+spec:
+  groups:
+    - name: latency_ownership
+      rules:
+        # Average client-side time per query, seconds.
+        - record: expense:db_query_client_seconds:avg2m
+          expr: |
+            sum(rate(db_query_duration_seconds_sum{namespace="expense", job="backend"}[2m]))
+            /
+            sum(rate(db_query_duration_seconds_count{namespace="expense", job="backend"}[2m]))
+        # Average server-side time per statement, seconds (parse + execute + lock wait, no network).
+        - record: expense:db_statement_server_seconds:avg2m
+          expr: |
+            sum(rate(mysql_perf_schema_events_statements_seconds_total{namespace="expense", job="mysql", schema="expense"}[2m]))
+            /
+            sum(rate(mysql_perf_schema_events_statements_total{namespace="expense", job="mysql", schema="expense"}[2m]))
+
+        # 20 ms: inside one VPC a round trip is 0.1-2 ms. 20 ms of extra time per query is a path
+        # problem (drill T4: netem delay on the mysql pod), not a slow query.
+        - alert: DBNetworkGapHigh
+          expr: (expense:db_query_client_seconds:avg2m - expense:db_statement_server_seconds:avg2m) > 0.020
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: "expense app (expense/backend -> expense/mysql-0): the network path adds {{ $value | humanizeDuration }} per query"
+            description: "About the expense app's database calls (namespace expense, backend pods -> mysql-0); the label namespace=monitoring only routes it to the platform team. The backend waits much longer for each query than MySQL spends on it: the time is lost between the pods (network, node, kube-proxy), not in SQL. Dashboard: Expense / Request journey (/d/expense-journey). Confirm there: the backend->DB segment grows while MySQL server time stays flat; a mysql2 span in Tempo is long while the slow log is empty. Check the nodes of backend and mysql-0: `kubectl -n expense get pods -o wide`, `kubectl get nodes`."
+            dashboard: /d/expense-journey
+            traceql: '{ resource.service.name = "expense-backend" && span.db.system.name = "mysql" && duration > 20ms }'

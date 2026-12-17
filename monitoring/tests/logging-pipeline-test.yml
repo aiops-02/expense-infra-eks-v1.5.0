@@ -1,0 +1,135 @@
+# promtool unit tests for the PrometheusRule logging-pipeline (k8s/platform/rules/logging-pipeline.yaml).
+#
+# scripts/check.sh extracts the spec first, then runs them; by hand, from the repo root:
+#   mkdir -p monitoring/tests/rendered
+#   yq '.spec' k8s/platform/rules/logging-pipeline.yaml > monitoring/tests/rendered/logging-pipeline.yaml
+#   cd monitoring/tests && promtool test rules logging-pipeline-test.yml
+#
+# Each alert fires on its input with the expected labels; and is quiet on a healthy pipeline.
+# ALERTS{...} expressions compare the full set of firing alerts, so an extra or a missing alert
+# fails the test.
+rule_files:
+  - rendered/logging-pipeline.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ------------------------------------------------------------------ healthy: nothing fires
+  - interval: 1m
+    input_series:
+      - series: 'up{job="loki", namespace="monitoring", instance="10.0.1.10:3100"}'
+        values: '1x20'
+      - series: 'kube_daemonset_status_desired_number_scheduled{job="kube-state-metrics", namespace="monitoring", daemonset="alloy"}'
+        values: '2x20'
+      - series: 'kube_daemonset_status_number_ready{job="kube-state-metrics", namespace="monitoring", daemonset="alloy"}'
+        values: '2x20'
+      - series: 'loki_discarded_samples_total{job="loki", namespace="monitoring", reason="per_stream_rate_limit", tenant="fake"}'
+        values: '0x20'
+      - series: 'loki_write_dropped_entries_total{job="alloy", namespace="monitoring", node="ip-10-20-1-10", reason="rate_limited", host="loki.monitoring.svc:3100"}'
+        values: '0x20'
+      - series: 'loki_s3_request_duration_seconds_count{job="loki", namespace="monitoring", operation="S3.PutObject", status_code="200"}'
+        values: '0+5x20'
+      # A missing object on GetObject counts as "500" too: must NOT fire LokiS3Errors.
+      - series: 'loki_s3_request_duration_seconds_count{job="loki", namespace="monitoring", operation="S3.GetObject", status_code="500"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - { eval_time: 15m, alertname: LokiDown, exp_alerts: [] }
+      - { eval_time: 15m, alertname: AlloyNotOnEveryNode, exp_alerts: [] }
+      - { eval_time: 15m, alertname: LokiRejectingLogs, exp_alerts: [] }
+      - { eval_time: 15m, alertname: AlloyCannotSendLogs, exp_alerts: [] }
+      - { eval_time: 15m, alertname: LokiS3Errors, exp_alerts: [] }
+
+  # ------------------------------------------------------------------ LokiDown: target down, then gone
+  - interval: 1m
+    input_series:
+      # up = 0 for 5 minutes, then the series disappears (StatefulSet scaled to 0).
+      - series: 'up{job="loki", namespace="monitoring", instance="10.0.1.10:3100"}'
+        values: '1 1 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LokiDown
+        exp_alerts: [] # just went down: pending
+      - eval_time: 5m
+        alertname: LokiDown
+        exp_alerts:
+          - exp_labels: { severity: critical, team: platform, namespace: monitoring }
+            exp_annotations:
+              summary: "Loki is down: no logs are stored, Explore and log alerts are blind"
+              description: "No Loki target is up. Alloy keeps its read positions and retries for a few minutes; after that, lines are dropped (AlloyCannotSendLogs). `kubectl -n monitoring get pods -l app.kubernetes.io/name=loki` and `kubectl -n monitoring logs statefulset/loki -c loki --tail=50`"
+      - eval_time: 15m
+        alertname: LokiDown
+        exp_alerts:
+          - exp_labels: { severity: critical, team: platform, namespace: monitoring }
+            exp_annotations:
+              summary: "Loki is down: no logs are stored, Explore and log alerts are blind"
+              description: "No Loki target is up. Alloy keeps its read positions and retries for a few minutes; after that, lines are dropped (AlloyCannotSendLogs). `kubectl -n monitoring get pods -l app.kubernetes.io/name=loki` and `kubectl -n monitoring logs statefulset/loki -c loki --tail=50`"
+
+  # ------------------------------------------------------------------ AlloyNotOnEveryNode: 1 of 3 not ready
+  - interval: 1m
+    input_series:
+      - series: 'kube_daemonset_status_desired_number_scheduled{job="kube-state-metrics", namespace="monitoring", daemonset="alloy"}'
+        values: '3x15'
+      - series: 'kube_daemonset_status_number_ready{job="kube-state-metrics", namespace="monitoring", daemonset="alloy"}'
+        values: '2x15'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: AlloyNotOnEveryNode
+        exp_alerts: [] # not ready from minute 0: pending (for: 1m, class value)
+      - eval_time: 10m
+        alertname: AlloyNotOnEveryNode
+        exp_alerts:
+          - exp_labels: { severity: warning, team: platform, namespace: monitoring, daemonset: alloy, job: kube-state-metrics }
+            exp_annotations:
+              summary: "Alloy is not Ready on 1 node(s): their pods' logs are not collected"
+              description: "DaemonSet monitoring/alloy wants a Ready pod on every node. `kubectl -n monitoring get pods -l app.kubernetes.io/name=alloy -o wide`"
+
+  # ------------------------------------------------------------------ LokiRejectingLogs: per-stream limit
+  - interval: 1m
+    input_series:
+      # 600 lines/min refused = 10 lines/s
+      - series: 'loki_discarded_samples_total{job="loki", namespace="monitoring", reason="per_stream_rate_limit", tenant="fake"}'
+        values: '0+600x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LokiRejectingLogs
+        exp_alerts:
+          - exp_labels: { severity: warning, team: platform, namespace: monitoring, reason: per_stream_rate_limit }
+            exp_annotations:
+              summary: "Loki rejects log lines: per_stream_rate_limit"
+              description: "10 lines/s refused with reason per_stream_rate_limit. Find the stream: Grafana -> Expense / Logs -> Noisiest streams, or Logging pipeline -> Loki ingest. Alloy retries 429s, then drops them."
+
+  # ------------------------------------------------------------------ AlloyCannotSendLogs: lines lost on one node
+  - interval: 1m
+    input_series:
+      - series: 'loki_write_dropped_entries_total{job="alloy", namespace="monitoring", node="ip-10-20-1-10", reason="ingester_error", host="loki.monitoring.svc:3100"}'
+        values: '0+120x15'
+      - series: 'loki_write_dropped_entries_total{job="alloy", namespace="monitoring", node="ip-10-20-2-20", reason="ingester_error", host="loki.monitoring.svc:3100"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AlloyCannotSendLogs
+        exp_alerts: [] # first rate at minute 1: pending (for: 1m, class value)
+      - eval_time: 12m
+        alertname: AlloyCannotSendLogs
+        exp_alerts:
+          - exp_labels: { severity: warning, team: platform, namespace: monitoring, node: ip-10-20-1-10, reason: ingester_error }
+            exp_annotations:
+              summary: "Alloy on ip-10-20-1-10 drops log lines: ingester_error"
+              description: "2 lines/s lost after retries (reason ingester_error: rate_limited / stream_limited = Loki said 429, ingester_error = Loki down or failing, queue_is_full). `kubectl -n monitoring logs -l app.kubernetes.io/name=alloy --tail=50 | grep -i error`"
+
+  # ------------------------------------------------------------------ LokiS3Errors: PutObject fails
+  - interval: 1m
+    input_series:
+      - series: 'loki_s3_request_duration_seconds_count{job="loki", namespace="monitoring", operation="S3.PutObject", status_code="500"}'
+        values: '0+6x15'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LokiS3Errors
+        exp_alerts: [] # first rate at minute 1: pending (for: 1m, class value)
+      - eval_time: 12m
+        alertname: LokiS3Errors
+        exp_alerts:
+          - exp_labels: { severity: critical, team: platform, namespace: monitoring, operation: S3.PutObject }
+            exp_annotations:
+              summary: "Loki's S3 calls fail: S3.PutObject"
+              description: "Logs are not written to (or listed in) the bucket. Look for AccessDenied / NoCredentialProviders: `kubectl -n monitoring logs statefulset/loki -c loki | grep -iE 'accessdenied|credential|s3'`; check `aws eks list-pod-identity-associations --cluster-name expense-eks`."

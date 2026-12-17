@@ -1,0 +1,31 @@
+# Applied by Terraform (k8s-expense.tf).
+# PodDisruptionBudgets: a node drain (upgrade, scale-in) may evict only one pod
+# of each at a time, so the app keeps answering. MySQL has one replica: no PDB
+# (it would block every drain).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: expense
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: frontend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: expense
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend

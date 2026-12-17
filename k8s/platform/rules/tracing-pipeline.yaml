@@ -1,0 +1,69 @@
+# PrometheusRule tracing-pipeline: is the trace pipeline itself healthy? Owned by the platform team.
+# Applied by Terraform (tracing.tf). Lab-fast `for:` values.
+#
+# The pipeline: app (OTel SDK / nginx otel module) -> Alloy on the same node (OTLP 4317/4318)
+# -> Tempo (OTLP 4317) -> S3. Prometheus scrapes Alloy (logging-servicemonitors.yaml, job alloy)
+# and Tempo (tracing-servicemonitors.yaml, job tempo).
+# Every alert: team: platform -> #platform-alerts (critical: + e-mail), root routes in kps values.
+# namespace: monitoring is set on purpose: an alert labelled namespace="expense" would ALSO match
+# the expense team's AlertmanagerConfig.
+# Metric names: what Tempo 3.1.2 and Alloy v1.22.1 really expose (monitoring/versions.md).
+#
+# Unlike logs, spans have no file on the node to re-read: Alloy keeps them in memory, retries for
+# ~5 minutes (exporter default), then drops them. A Tempo outage = a gap in the traces (drill T8).
+#
+# Test: monitoring/tests/tracing-pipeline-test.yml (README, "Tests").
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: tracing-pipeline
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: tracing-pipeline
+    app.kubernetes.io/part-of: monitoring
+    release: kps # without it Prometheus silently ignores these rules
+spec:
+  groups:
+    - name: tracing_pipeline
+      rules:
+        # No scrapeable Tempo = no new traces stored, trace links in Grafana return "not found",
+        # no span metrics / service graph. absent() also fires when the target is gone completely
+        # (StatefulSet scaled to 0: drill T8).
+        - alert: TempoDown
+          expr: absent(up{job="tempo", namespace="monitoring"} == 1)
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: critical, team: platform, namespace: monitoring }
+          annotations:
+            summary: "Tempo is down: new traces are being lost"
+            description: "No Tempo target is up. Alloy retries for ~5 minutes, then drops the spans: unlike logs, that window cannot be filled in later. `kubectl -n monitoring get pods -l app.kubernetes.io/name=tempo` and `kubectl -n monitoring logs statefulset/tempo --tail=50`"
+            dashboard: /d/tracing-pipeline
+
+        # Alloy cannot hand spans to Tempo. Two signals, because the first one is late:
+        #   send_failed_spans  spans dropped AFTER the retries (~5 minutes after the problem starts)
+        #   queue_size         batches waiting for a retry: normally 0 at scrape time, > 0 for the
+        #                      whole outage (as long as apps send spans)
+        - alert: AlloyCannotSendSpans
+          expr: |
+            sum by (node) (rate(otelcol_exporter_send_failed_spans_total{job="alloy", namespace="monitoring", component_id="otelcol.exporter.otlp.tempo"}[5m])) > 0
+            or
+            max by (node) (otelcol_exporter_queue_size{job="alloy", namespace="monitoring", component_id="otelcol.exporter.otlp.tempo", data_type="traces"}) > 0
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: "Alloy on {{ $labels.node }} cannot send spans to Tempo"
+            description: "Spans are queued for a retry or already dropped. Usually Tempo is down or unreachable (TempoDown). `kubectl -n monitoring logs -l app.kubernetes.io/name=alloy --tail=100 | grep -i 'exporting failed'`"
+            dashboard: /d/tracing-pipeline
+
+        # Tempo received the spans but refused to keep them, by reason (rate_limited,
+        # trace_too_large, live_traces_exceeded ...). The counter only appears after the first discard.
+        - alert: TempoDiscardingSpans
+          expr: sum by (reason) (rate(tempo_discarded_spans_total{job="tempo", namespace="monitoring"}[5m])) > 0
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: "Tempo discards spans: {{ $labels.reason }}"
+            description: "{{ $value | humanize }} spans/s refused with reason {{ $labels.reason }}. Limits are in the Tempo values (overrides). `kubectl -n monitoring logs statefulset/tempo | grep -i discard`"
+            dashboard: /d/tracing-pipeline

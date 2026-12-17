@@ -1,0 +1,289 @@
+// Grafana Alloy pipeline: every container's log on this node -> Loki, and (since v1.4.0) the apps'
+// traces -> Tempo. Owned by the platform team.
+// Runs in every pod of the Alloy DaemonSet (one per node). Terraform passes this file to the chart
+// with file() (terraform/logging.tf); a change here rolls the DaemonSet by itself.
+//
+// Read it top to bottom, it is the order a log line travels:
+//   1. discovery.kubernetes   which pods run on THIS node            (list + watch the API server)
+//   2. discovery.relabel      which labels each log file gets         (once per file, not per line)
+//   3. loki.source.file       read the files, remember the position
+//   4. loki.process           per line: parse, drop noise, keep `level` as structured metadata
+//   5. loki.write             batch, compress, push to Loki
+//
+// Traces (separate pipeline, OpenTelemetry components):
+//   6. otelcol.receiver.otlp            apps send OTLP here (gRPC 4317, HTTP 4318)
+//   7. otelcol.processor.k8sattributes  who sent it: namespace, pod, node, deployment
+//   8. otelcol.processor.batch          collect, then send in one go
+//   9. otelcol.exporter.otlp            to Tempo (memory only: no buffer on disk)
+//
+// Check it: alloy fmt k8s/platform/alloy/config.alloy && alloy validate k8s/platform/alloy/config.alloy
+// (scripts/check.sh does both). Never use double curly braces in this file: the chart runs it
+// through Helm's template engine.
+
+// ---- 1. LIST + WATCH ----------------------------------------------------------------------
+// Alloy LISTS the pods once, then WATCHES: the API server pushes an event only when a pod is added,
+// changes or goes away. Nothing is polled. The field selector asks the API server for the pods of
+// THIS node only (NODE_NAME comes from the downward API, alloy-values.yaml), so each Alloy pod
+// caches a few dozen pods, not the whole cluster.
+// attach_metadata.namespace adds the namespace's own labels (__meta_kubernetes_namespace_label_*),
+// so the owner label `team` of the namespace can become a log label.
+// Class question: "does Alloy ask Kubernetes for every line?" No: list once, then events only.
+discovery.kubernetes "pods" {
+	role = "pod"
+
+	selectors {
+		role  = "pod"
+		field = "spec.nodeName=" + sys.env("NODE_NAME")
+	}
+
+	attach_metadata {
+		namespace = true
+	}
+}
+
+// ---- 2. LABELS: one set per container log file (= one Loki stream) ---------------------------
+// Computed once per container when the pod appears, never per line. These are the ONLY index
+// labels: namespace, pod, container, app, node, team (+ cluster, step 5). Few labels with few
+// values = few streams = a small, fast index.
+// Never a label: the pod UID, request/trace/user ids, `level`, any JSON field. They would make a
+// new stream per value (Loki would slow down and finally refuse them). Search them in the line
+// instead (| json, |=), or keep them as structured metadata (step 4).
+// Class question: "why is `pod` a label but `request_id` is not?" pods change every few days,
+// request ids on every line.
+discovery.relabel "pods" {
+	targets = discovery.kubernetes.pods.targets
+
+	rule {
+		source_labels = ["__meta_kubernetes_namespace"]
+		target_label  = "namespace"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_container_name"]
+		target_label  = "container"
+	}
+
+	// app: the pod label app.kubernetes.io/name, or else the older `app` label.
+	rule {
+		source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name", "__meta_kubernetes_pod_label_app"]
+		separator     = ";"
+		regex         = "^;*([^;]+).*$"
+		target_label  = "app"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_node_name"]
+		target_label  = "node"
+	}
+
+	// team: the owner label of the NAMESPACE (k8s/platform/namespaces.yaml), not of the pod. An
+	// unlabelled namespace gives no team label, exactly like the Prometheus side.
+	rule {
+		source_labels = ["__meta_kubernetes_namespace_label_team"]
+		target_label  = "team"
+	}
+
+	// The file to read. The kubelet writes each container's output to
+	//   /var/log/pods/<namespace>_<pod>_<pod UID>/<container>/<restart count>.log
+	// The UID is in the PATH only (to find the file), never in a label.
+	rule {
+		source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+		separator     = "/"
+		target_label  = "__path__"
+		replacement   = "/var/log/pods/*$1/*.log"
+	}
+}
+
+// Expands the glob (0.log, 1.log after a restart ...). A pod with several container ports is
+// still read once per file.
+local.file_match "pods" {
+	path_targets = discovery.relabel.pods.output
+}
+
+// ---- 3. READ ---------------------------------------------------------------------------------
+// Tails every file and remembers how far it got (positions file in /var/lib/alloy on the node,
+// so a new Alloy pod continues where the old one stopped). While Loki is down, step 5 retries
+// and this step waits: nothing is skipped (drill L7).
+// Class question: "what if Loki is down for 3 minutes?" the lines wait and arrive late, in order.
+loki.source.file "pods" {
+	targets    = local.file_match.pods.targets
+	forward_to = [loki.process.pods.receiver]
+}
+
+// ---- 4. PROCESS, per line ---------------------------------------------------------------------
+// Class question: "why is `level` not a label?" Every value would be a new stream for every pod.
+// Structured metadata is stored next to the line, not in the index: still filterable
+// ({container="backend"} | level="error") at no index cost.
+loki.process "pods" {
+	// The kubelet's CRI format: "<time> stdout|stderr F|P <message>". Keeps the message, uses the
+	// kubelet's timestamp, joins partial (P) lines.
+	stage.cri { }
+
+	// MySQL's slow query log (Changes 01): written to a FILE by mysqld, printed to stdout by the
+	// slow-log sidecar (k8s/expense/app/mysql.yaml). One entry = about 5 lines:
+	//   # Time: ...   # User@Host: ...   # Query_time: ... Lock_time: ...   SET timestamp=...;   <the SQL>
+	// Join them into ONE log line, only for that container's stream: in Explore one slow query is
+	// one entry, and `| regexp` reads Query_time and Rows_examined from it. Runs after stage.cri
+	// (it must see the real lines, not the CRI prefix). A new entry starts at "# Time:"; the last
+	// one is flushed after max_wait_time.
+	stage.match {
+		selector = "{container=\"slow-log\"}"
+
+		stage.multiline {
+			firstline     = "^# Time:"
+			max_wait_time = "3s"
+		}
+	}
+
+	// Safety net for probe noise, counted by reason (Logging pipeline dashboard, "dropped/s").
+	// Nothing of ours should reach it: the frontend's nginx already skips kube-probe and ALB
+	// health checks at the source (k8s/expense/app/frontend.yaml) and the backend skips its probes
+	// at the source too (pino-http, image eks-1.1.0). Drill L5 shows it working with a pod that does log them.
+	stage.drop {
+		expression          = ".*(GET /api/health|kube-probe/|ELB-HealthChecker|/stub_status).*"
+		drop_counter_reason = "health_checks"
+	}
+
+	// level, from what the apps really write (monitoring/versions.md):
+	//   backend (expense-backend:eks-1.1.0): JSON, "level":"info" | "warn" | "error" (text)
+	//   frontend: the nginx error log (plain text, stderr) writes "[error]", "[warn]" ...;
+	//             its JSON access log has no level
+	//   MySQL: its own text format, no level taken
+	// A stage that doesn't match a line does nothing: a line that isn't JSON passes stage.json
+	// untouched (it is not dropped, not changed), it just gets no level from it.
+	stage.regex {
+		expression = "\\[(?P<level>emerg|alert|crit|error|warn)\\] "
+	}
+
+	stage.json {
+		expressions = {level = "level"}
+	}
+
+	// Debug lines never reach Loki, whatever an app's LOG_LEVEL says: counted by reason
+	// (Logging pipeline dashboard, "dropped/s"). The backend runs with LOG_LEVEL=info.
+	stage.drop {
+		source              = "level"
+		value               = "debug"
+		drop_counter_reason = "debug_level"
+	}
+
+	// level and stream (stdout/stderr, from stage.cri) as structured metadata: filterable,
+	// not indexed.
+	stage.structured_metadata {
+		values = {
+			level  = "",
+			stream = "",
+		}
+	}
+
+	// Two labels the components add on their own, removed here:
+	//   filename  loki.source.file's path: /var/log/pods/<ns>_<pod>_<UID>/... = the pod UID as a label
+	//   stream    stage.cri's stdout/stderr: would split each container into two streams
+	//             (nginx's JSON access log and its error log are ONE stream: drill L8)
+	stage.label_drop {
+		values = ["filename", "stream"]
+	}
+
+	forward_to = [loki.write.default.receiver]
+}
+
+// ---- 5. BATCH + COMPRESS + PUSH ------------------------------------------------------------------
+// Lines are collected into batches (1 MiB or 1 s, whichever first), snappy-compressed and pushed
+// to Loki's distributor. On 429 (rate limit, drill L4) or 5xx (Loki down, drill L7) the batch is
+// retried with backoff (0.5 s up to 5 min, 10 tries). Defaults, written out for the class.
+loki.write "default" {
+	endpoint {
+		url        = "http://loki.monitoring.svc:3100/loki/api/v1/push"
+		batch_size = "1MiB"
+		batch_wait = "1s"
+	}
+
+	// Same value as Prometheus's external label `cluster` (k8s/platform/kps-values.yaml.tftpl).
+	external_labels = {
+		cluster = "expense-eks",
+	}
+}
+
+// =============================================================================================
+// TRACES (since v1.4.0). A separate pipeline: spans are not log lines, so none of the loki.*
+// components above touch them.
+//
+// Logs vs traces, the one thing to remember (drills L7 and T8):
+//   logs   = FILES on the node. If Loki is down, Alloy waits and re-reads: nothing is lost.
+//   spans  = pushed over the network into Alloy's MEMORY. If Tempo is down longer than the retry
+//            queue lasts, they are DROPPED. Nothing re-sends them.
+// =============================================================================================
+
+// ---- 6. TRACES IN -------------------------------------------------------------------------------
+// Apps send OTLP to the Alloy on THEIR node: the Service `alloy` has internalTrafficPolicy: Local
+// (alloy-values.yaml). nginx (frontend) and the backend use gRPC 4317; 4318 is OTLP/HTTP for apps
+// that can't do gRPC.
+otelcol.receiver.otlp "apps" {
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
+
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		traces = [otelcol.processor.k8sattributes.default.input]
+	}
+}
+
+// ---- 7. WHO SENT IT ------------------------------------------------------------------------------
+// The sender's pod IP (the connection's source address) -> its pod -> resource attributes
+// k8s.namespace.name, k8s.pod.name, k8s.node.name, k8s.deployment.name on every span.
+// Works because the connection comes straight from the pod IP: same node, no NAT (Local policy).
+// Like step 1: list + watch, not a lookup per span; the filter keeps the cache to THIS node's pods.
+// Tempo's "Logs for this span" maps k8s.namespace.name -> the Loki label namespace (kps values).
+otelcol.processor.k8sattributes "default" {
+	extract {
+		metadata = ["k8s.namespace.name", "k8s.pod.name", "k8s.node.name", "k8s.deployment.name"]
+	}
+
+	filter {
+		node = sys.env("NODE_NAME")
+	}
+
+	output {
+		traces = [otelcol.processor.batch.default.input]
+	}
+}
+
+// ---- 8. BATCH ----------------------------------------------------------------------------------
+// Same idea as loki.write: collect spans for up to 1 s (or 8192 spans), then send one request.
+otelcol.processor.batch "default" {
+	timeout = "1s"
+
+	output {
+		traces = [otelcol.exporter.otlp.tempo.input]
+	}
+}
+
+// ---- 9. OUT: to Tempo ------------------------------------------------------------------------------
+// OTLP gRPC to Tempo's distributor. While Tempo is down the exporter retries (sending queue in
+// MEMORY, retry with backoff up to 5 minutes); after that the spans are dropped and counted
+// (otelcol_exporter_send_failed_spans_total: alert AlloyCannotSendSpans). Compare drill L7 (logs
+// arrive late) with drill T8 (that window has no traces at all).
+otelcol.exporter.otlp "tempo" {
+	client {
+		endpoint = "tempo.monitoring.svc.cluster.local:4317"
+
+		tls {
+			insecure = true // inside the cluster, plain gRPC
+		}
+	}
+}
+
+// Alloy UI (kubectl -n monitoring port-forward ds/alloy 12345, then http://localhost:12345):
+// the graph of these components; open one -> Live debugging shows the lines going through it.
+livedebugging {
+	enabled = true
+}

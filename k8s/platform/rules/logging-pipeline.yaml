@@ -1,0 +1,79 @@
+# PrometheusRule logging-pipeline: is the log pipeline itself healthy? Owned by the platform team.
+# Applied by Terraform (logging.tf). Lab-fast `for:` values.
+#
+# These are Prometheus rules about Loki and Alloy (scraped through
+# k8s/platform/monitoring/logging-servicemonitors.yaml, jobs loki and alloy). The LogQL alerts
+# about the APP's logs are Loki rules, owned by the app team (k8s/expense/monitoring/loki-rules.yaml).
+# Every alert: team: platform -> #platform-alerts (critical: + e-mail), root routes in kps values.
+# Metric names: what Loki 3.7.11 and Alloy v1.22.1 really expose (monitoring/versions.md).
+#
+# Test: monitoring/tests/logging-pipeline-test.yml (README, "Tests").
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: logging-pipeline
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: logging-pipeline
+    app.kubernetes.io/part-of: monitoring
+    release: kps # without it Prometheus silently ignores these rules
+spec:
+  groups:
+    - name: logging_pipeline
+      rules:
+        # No scrapeable Loki = no ingestion, no queries, no log alerts. absent() also fires when
+        # the target is gone completely (StatefulSet scaled to 0: drill L7).
+        - alert: LokiDown
+          expr: absent(up{job="loki", namespace="monitoring"} == 1)
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: critical, team: platform, namespace: monitoring }
+          annotations:
+            summary: "Loki is down: no logs are stored, Explore and log alerts are blind"
+            description: "No Loki target is up. Alloy keeps its read positions and retries for a few minutes; after that, lines are dropped (AlloyCannotSendLogs). `kubectl -n monitoring get pods -l app.kubernetes.io/name=loki` and `kubectl -n monitoring logs statefulset/loki -c loki --tail=50`"
+
+        # A node without a Ready Alloy pod: nobody reads the logs of the pods on that node.
+        - alert: AlloyNotOnEveryNode
+          expr: |
+            kube_daemonset_status_desired_number_scheduled{namespace="monitoring", daemonset="alloy"}
+              - kube_daemonset_status_number_ready{namespace="monitoring", daemonset="alloy"}
+            > 0
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: platform }
+          annotations:
+            summary: "Alloy is not Ready on {{ $value }} node(s): their pods' logs are not collected"
+            description: "DaemonSet monitoring/alloy wants a Ready pod on every node. `kubectl -n monitoring get pods -l app.kubernetes.io/name=alloy -o wide`"
+
+        # Loki refused lines, by reason: per_stream_rate_limit (one noisy stream: drill L4),
+        # rate_limited (the whole tenant), line_too_long, stream_limit, too_far_behind ...
+        - alert: LokiRejectingLogs
+          expr: sum by (reason) (rate(loki_discarded_samples_total{job="loki", namespace="monitoring"}[5m])) > 0
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: "Loki rejects log lines: {{ $labels.reason }}"
+            description: "{{ $value | humanize }} lines/s refused with reason {{ $labels.reason }}. Find the stream: Grafana -> Expense / Logs -> Noisiest streams, or Logging pipeline -> Loki ingest. Alloy retries 429s, then drops them."
+
+        # Lines Alloy gave up on (after its retries) or could not queue: these never reach Loki.
+        - alert: AlloyCannotSendLogs
+          expr: sum by (node, reason) (rate(loki_write_dropped_entries_total{job="alloy", namespace="monitoring"}[5m])) > 0
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: "Alloy on {{ $labels.node }} drops log lines: {{ $labels.reason }}"
+            description: "{{ $value | humanize }} lines/s lost after retries (reason {{ $labels.reason }}: rate_limited / stream_limited = Loki said 429, ingester_error = Loki down or failing, queue_is_full). `kubectl -n monitoring logs -l app.kubernetes.io/name=alloy --tail=50 | grep -i error`"
+
+        # Loki can't read/write its bucket (Pod Identity association, IAM policy, bucket gone).
+        # Loki counts every failed S3 call as status_code="500". GetObject is left out: a missing
+        # object there is normal and counted the same way.
+        - alert: LokiS3Errors
+          expr: sum by (operation) (rate(loki_s3_request_duration_seconds_count{job="loki", namespace="monitoring", status_code!="200", operation!="S3.GetObject"}[5m])) > 0
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: critical, team: platform, namespace: monitoring }
+          annotations:
+            summary: "Loki's S3 calls fail: {{ $labels.operation }}"
+            description: "Logs are not written to (or listed in) the bucket. Look for AccessDenied / NoCredentialProviders: `kubectl -n monitoring logs statefulset/loki -c loki | grep -iE 'accessdenied|credential|s3'`; check `aws eks list-pod-identity-associations --cluster-name expense-eks`."

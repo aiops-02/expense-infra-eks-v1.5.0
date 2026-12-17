@@ -1,0 +1,542 @@
+# PrometheusRule expense-rules: recording rules, SLOs and alerts of the expense team.
+# Applied by Terraform (k8s-expense.tf).
+#
+# Plain YAML, not a template: {{ $labels.pod }} and {{ $value }} in the annotations are
+# written exactly the way Prometheus/Alertmanager expect them (same as on the VM).
+# Prometheus loads it because of the label release: kps (kps values:
+# ruleSelectorNilUsesHelmValues: true). The Operator's admission webhook rejects
+# invalid PromQL at apply time.
+#
+# Ownership: every alert has the label team: expense, and the Operator adds
+# namespace="expense" to every alert and every selector of this file (enforced namespace
+# label, kps values). The expense AlertmanagerConfig (alertmanagerconfig.yaml.tftpl)
+# delivers them to #expense-alerts. Pod and workload health (OOMKilled, memory near limit,
+# crash loops ...) is NOT here: the platform's generic pod-health rules cover every
+# namespace and send expense's to the expense team (k8s/platform/rules/pod-health.yaml).
+#
+# SLO numbers written out below:
+#   slo:availability:objective 0.995, slo:latency:objective 0.99,
+#   latency threshold le="0.5" (must be one of the backend's histogram buckets:
+#   0.01 ... 0.5, 1, 2, 5).
+#
+# Test: monitoring/tests/expense-rules-test.yml (README, "Tests").
+#
+# MySQL (v1.4.0): group expense_mysql. Metric names = what mysqld-exporter v0.21.0 exposes with the
+# collectors in k8s/expense/app/mysql.yaml (monitoring/versions.md). Annotations: `dashboard` (a
+# Grafana path; Slack prints it with the Grafana URL), `logql` / `traceql` where a log or trace
+# query helps (Slack prints them too).
+#
+# Conventions: rate() before sum by(); errors are status_code=~"5..";
+# valid traffic is job="backend", route!~"unmatched|/api/health.*";
+# `or vector(0)` on ratio numerators only; aggregate by job/route/namespace/pod,
+# never by instance (pod IPs change on every restart); every $labels.x used in
+# an alert is in its by() clause. No range longer than [15d] (edge Prometheus
+# keeps 15 days; 30-day SLO, budget and SLA belong in Mimir).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: expense-rules
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: expense
+    app.kubernetes.io/part-of: expense
+    release: kps   # without it Prometheus silently ignores these rules
+spec:
+  groups:
+    - name: backend_recording_rules
+      rules:
+        - record: job_route:http_requests:rate5m
+          expr: sum by (job, route, method, status_code) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[5m]))
+        - record: job:http_errors:ratio_rate2m
+          expr: |
+            (sum by (job) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[2m])) or (sum by (job) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[2m])) * 0))
+            /
+            sum by (job) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[2m]))
+        - record: job:http_request_duration_seconds:p99_2m
+          expr: histogram_quantile(0.99, sum by (job, le) (rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*"}[2m])))
+        - record: job:http_request_duration_seconds:p50_5m
+          expr: histogram_quantile(0.50, sum by (job, le) (rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*"}[5m])))
+
+    - name: mysql_recording_rules
+      rules:
+        - record: mysql:connections_used:ratio
+          expr: mysql_global_status_threads_connected / mysql_global_variables_max_connections
+        - record: mysql:queries:rate5m
+          expr: rate(mysql_global_status_questions[5m])
+        - record: mysql:slow_queries:rate2m
+          expr: rate(mysql_global_status_slow_queries[2m])
+        # v1.4.0 (Changes 01). One series per job (one MySQL here).
+        # Threads actually executing a statement right now (sleeping connections don't count;
+        # the exporter's own scrape query is 1 of them).
+        - record: mysql:threads_running:max
+          expr: max by (job) (mysql_global_status_threads_running)
+        # Share of InnoDB page reads served from memory: 1 - disk reads / logical reads.
+        - record: mysql:buffer_pool_hit:ratio5m
+          expr: |
+            1 - (
+              sum by (job) (rate(mysql_global_status_innodb_buffer_pool_reads[5m]))
+              /
+              sum by (job) (rate(mysql_global_status_innodb_buffer_pool_read_requests[5m]))
+            )
+        # Average row lock wait. Innodb_row_lock_time is in MILLISECONDS and grows when a wait ENDS.
+        - record: mysql:row_lock_wait_avg_seconds:rate5m
+          expr: |
+            sum by (job) (rate(mysql_global_status_innodb_row_lock_time[5m])) / 1000
+            /
+            sum by (job) (rate(mysql_global_status_innodb_row_lock_waits[5m]))
+        # MySQL's own time per statement in the app's schema (performance_schema digests; server
+        # side: parse + execute + lock wait, no network). Average, so it can be compared with the
+        # backend's per-query time (Expense / Request journey).
+        - record: mysql:statement_server_seconds:avg5m
+          expr: |
+            sum by (job) (rate(mysql_perf_schema_events_statements_seconds_total{job="mysql", schema="expense"}[5m]))
+            /
+            sum by (job) (rate(mysql_perf_schema_events_statements_total{job="mysql", schema="expense"}[5m]))
+        # The backend's side of the pool (backend image eks-1.2.0): average wait for a connection,
+        # and the share of the pool in use (all backend pods together).
+        - record: backend:db_pool_acquire_seconds:avg2m
+          expr: |
+            sum by (job) (rate(db_pool_acquire_seconds_sum{job="backend"}[2m]))
+            /
+            sum by (job) (rate(db_pool_acquire_seconds_count{job="backend"}[2m]))
+        - record: backend:db_pool_in_use:ratio
+          expr: |
+            sum by (job) (db_pool_connections{job="backend", state="in_use"})
+            /
+            sum by (job) (db_pool_size{job="backend"})
+
+    - name: blackbox_recording_rules
+      rules:
+        - record: probe:success:avg5m
+          expr: avg by (job, probe) (avg_over_time(probe_success[5m]))
+        - record: probe:ssl_cert_days_left
+          expr: (probe_ssl_earliest_cert_expiry - time()) / 86400
+
+    # ---------------------------------------------------------------
+    # Short windows: used by burn-rate alerts. Evaluated every 30s.
+    # SLI = good / valid. Valid = real API traffic (no unmatched 404s,
+    # no health checks). Bad = 5xx only (4xx is the client's fault).
+    # (VM v1.4 A3, unchanged.)
+    # ---------------------------------------------------------------
+    - name: slo_recording_rules
+      interval: 30s
+      rules:
+        # The targets live in ONE place: these two rules.
+        - record: slo:availability:objective
+          expr: vector(0.995)
+        - record: slo:latency:objective
+          expr: vector(0.99)
+
+        # ---- Availability SLI: share of valid requests that were NOT 5xx
+        - record: sli:availability:ratio_rate5m
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[5m])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[5m]))
+            )
+        - record: sli:availability:ratio_rate30m
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[30m])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[30m]))
+            )
+        - record: sli:availability:ratio_rate1h
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[1h])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[1h]))
+            )
+        - record: sli:availability:ratio_rate6h
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[6h])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[6h]))
+            )
+
+        # ---- Latency SLI: share of valid requests answered within the threshold
+        # Needs a bucket with that le (prom-client buckets of the backend have 0.5).
+        - record: sli:latency:ratio_rate5m
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[5m]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[5m]))
+        - record: sli:latency:ratio_rate30m
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[30m]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[30m]))
+        - record: sli:latency:ratio_rate1h
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[1h]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[1h]))
+        - record: sli:latency:ratio_rate6h
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[6h]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[6h]))
+
+        # ---- Burn rate = observed error ratio / allowed error ratio
+        # 1 = budget lasts exactly 30 days. 14.4 = gone in ~2 days.
+        - record: slo:availability:burn_rate5m
+          expr: (1 - sli:availability:ratio_rate5m) / (1 - slo:availability:objective)
+        - record: slo:availability:burn_rate30m
+          expr: (1 - sli:availability:ratio_rate30m) / (1 - slo:availability:objective)
+        - record: slo:availability:burn_rate1h
+          expr: (1 - sli:availability:ratio_rate1h) / (1 - slo:availability:objective)
+        - record: slo:availability:burn_rate6h
+          expr: (1 - sli:availability:ratio_rate6h) / (1 - slo:availability:objective)
+
+        - record: slo:latency:burn_rate5m
+          expr: (1 - sli:latency:ratio_rate5m) / (1 - slo:latency:objective)
+        - record: slo:latency:burn_rate30m
+          expr: (1 - sli:latency:ratio_rate30m) / (1 - slo:latency:objective)
+        - record: slo:latency:burn_rate1h
+          expr: (1 - sli:latency:ratio_rate1h) / (1 - slo:latency:objective)
+        - record: slo:latency:burn_rate6h
+          expr: (1 - sli:latency:ratio_rate6h) / (1 - slo:latency:objective)
+
+    # ---------------------------------------------------------------
+    # 15-day window: the longest window the edge can hold (retention 15d).
+    # 30-day SLO, error budget and SLA live in Mimir, not here.
+    # Heavier queries, so evaluated once a minute. (VM v1.5, unchanged.)
+    # ---------------------------------------------------------------
+    - name: slo_recording_rules_15d
+      interval: 1m
+      rules:
+        - record: sli:availability:requests:increase15d
+          expr: sum(increase(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[15d]))
+        - record: sli:availability:errors:increase15d
+          expr: sum(increase(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[15d])) or vector(0)
+        - record: sli:availability:ratio_rate15d
+          expr: 1 - (sli:availability:errors:increase15d / sli:availability:requests:increase15d)
+        - record: slo:availability:burn_rate15d
+          expr: (1 - sli:availability:ratio_rate15d) / (1 - slo:availability:objective)
+        # Share of the 30-day budget spent in the last 15 days (assumes even traffic): burn15d * 15/30
+        - record: slo:availability:budget_spent_15d:ratio
+          expr: slo:availability:burn_rate15d * 0.5
+
+        - record: sli:latency:requests:increase15d
+          expr: sum(increase(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[15d]))
+        - record: sli:latency:fast:increase15d
+          expr: sum(increase(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[15d]))
+        - record: sli:latency:ratio_rate15d
+          expr: sli:latency:fast:increase15d / sli:latency:requests:increase15d
+        - record: slo:latency:burn_rate15d
+          expr: (1 - sli:latency:ratio_rate15d) / (1 - slo:latency:objective)
+        - record: slo:latency:budget_spent_15d:ratio
+          expr: slo:latency:burn_rate15d * 0.5
+
+    # Multi-window, multi-burn-rate alerts (Google SRE Workbook, ch. 5).
+    # Long window = "is it serious?"  Short window = "is it still happening?"
+    # Both must be true, so the alert fires fast AND resolves fast.
+    - name: slo_alerts
+      rules:
+        - alert: AvailabilitySLOFastBurn
+          expr: slo:availability:burn_rate1h > 14.4 and slo:availability:burn_rate5m > 14.4
+          # class value; production: for: 2m
+          for: 1m
+          labels:
+            severity: critical
+            team: expense
+            slo: availability
+          annotations:
+            summary: "Availability budget burning {{ $value | humanize }}x (1h window)"
+            description: "Over 14.4x burn on both 1h and 5m windows: about 2% of the 30-day error budget is spent every hour. Users are getting 5xx now."
+
+        - alert: AvailabilitySLOSlowBurn
+          expr: slo:availability:burn_rate6h > 6 and slo:availability:burn_rate30m > 6
+          # for: 15m kept in class too: SLO maths: the slow-burn pair (6h/30m windows) is meant to be slow
+          for: 15m
+          labels:
+            severity: warning
+            team: expense
+            slo: availability
+          annotations:
+            summary: "Availability budget burning {{ $value | humanize }}x (6h window)"
+            description: "Over 6x burn on both 6h and 30m windows: about 5% of the 30-day budget spent in 6 hours. Not an emergency, but fix it today."
+
+        - alert: LatencySLOFastBurn
+          expr: slo:latency:burn_rate1h > 14.4 and slo:latency:burn_rate5m > 14.4
+          # class value; production: for: 2m
+          for: 1m
+          labels:
+            severity: critical
+            team: expense
+            slo: latency
+          annotations:
+            summary: "Latency budget burning {{ $value | humanize }}x (1h window)"
+            description: "Too many requests slower than 500ms on both 1h and 5m windows (objective: 99% under 500ms)."
+
+        - alert: LatencySLOSlowBurn
+          expr: slo:latency:burn_rate6h > 6 and slo:latency:burn_rate30m > 6
+          # for: 15m kept in class too: SLO maths: the slow-burn pair (6h/30m windows) is meant to be slow
+          for: 15m
+          labels:
+            severity: warning
+            team: expense
+            slo: latency
+          annotations:
+            summary: "Latency budget burning {{ $value | humanize }}x (6h window)"
+            description: "Slow-request share is 6x the allowed rate on both 6h and 30m windows."
+
+        # The edge holds 15 days, so this is the longest-window alert here. The
+        # 30-day "budget exhausted" alert lives in the Mimir ruler.
+        - alert: AvailabilitySLO15dOverBudget
+          expr: slo:availability:burn_rate15d > 1
+          # for: 5m kept in class too: SLO maths: a 15-day budget does not change in minutes
+          for: 5m
+          labels:
+            severity: warning
+            team: expense
+            slo: availability
+          annotations:
+            summary: "15-day burn rate is {{ $value | humanize }}x: on pace to break the 30-day SLO"
+            description: "Over the last 15 days errors ran above the allowed rate. The 30-day verdict and the remaining budget are on the Mimir dashboard."
+
+    - name: expense_alerts
+      rules:
+        - alert: BackendDown
+          expr: absent(up{job="backend"} == 1)
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "No backend pod can be scraped (job backend)"
+            description: "Prometheus has not scraped any healthy backend target for 2 minutes. Check `kubectl -n expense get pods -l app.kubernetes.io/name=backend`."
+
+        - alert: BackendHighErrorRate
+          expr: job:http_errors:ratio_rate2m > 0.05
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of requests fail with 5xx"
+            description: "More than 5 % of {{ $labels.job }} requests returned 5xx over the last 2 minutes."
+
+        - alert: BackendHighLatencyP99
+          expr: job:http_request_duration_seconds:p99_2m > 0.5
+          # class value; production: for: 10m
+          for: 2m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $labels.job }}: p99 latency is {{ $value | humanizeDuration }}"
+            description: "The 99th percentile of {{ $labels.job }} request duration has been above 0.5 s (over 2 minutes) for 2 minutes."
+
+        # Needs the mysqld-exporter sidecar (k8s/expense/app/mysql.yaml).
+        - alert: MySQLDown
+          expr: mysql_up{job="mysql"} == 0 or absent(mysql_up{job="mysql"})
+          for: 1m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "MySQL is down or its exporter cannot reach it (job {{ $labels.job }})"
+            description: "mysqld-exporter reports mysql_up = 0, or no mysql_up series exists at all. Check `kubectl -n expense logs mysql-0 -c mysql`."
+
+        # Needs the nginx-exporter sidecar (k8s/expense/app/frontend.yaml).
+        - alert: NginxDown
+          expr: nginx_up == 0
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "nginx in {{ $labels.namespace }}/{{ $labels.pod }} is not answering stub_status"
+            description: "The nginx-exporter sidecar in {{ $labels.namespace }}/{{ $labels.pod }} cannot read stub_status for 2 minutes."
+
+        - alert: ProbeFailed
+          expr: probe_success == 0
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "Blackbox probe {{ $labels.probe }} fails ({{ $labels.instance }})"
+            description: "Probe {{ $labels.probe }} of job {{ $labels.job }} against {{ $labels.instance }} has failed for 2 minutes."
+
+        - alert: CertExpiringSoon
+          expr: probe:ssl_cert_days_left < 14
+          # for: 1h kept in class too: days of warning; nothing to demo in class
+          for: 1h
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "Certificate of {{ $labels.instance }} expires in {{ $value | printf \"%.0f\" }} days"
+            description: "The TLS certificate seen by probe {{ $labels.probe }} expires in less than 14 days. ACM should renew it automatically: check the validation record."
+
+        - alert: CertExpiringSoon
+          expr: probe:ssl_cert_days_left < 7
+          # for: 1h kept in class too: days of warning; nothing to demo in class
+          for: 1h
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "Certificate of {{ $labels.instance }} expires in {{ $value | printf \"%.0f\" }} days"
+            description: "The TLS certificate seen by probe {{ $labels.probe }} expires in less than 7 days."
+
+    # ---------------------------------------------------------------
+    # MySQL and the backend's connection pool (v1.4.0, Changes 01).
+    # MySQLDown stays in expense_alerts above. Connections near the limit: MySQLConnectionsNearLimit.
+    # Drills: drills/db/ (D01-D19), README "Database".
+    # ---------------------------------------------------------------
+    - name: expense_mysql
+      rules:
+        - alert: MySQLConnectionsNearLimit
+          expr: mysql:connections_used:ratio > 0.8
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "MySQL {{ $labels.pod }} uses {{ $value | humanizePercentage }} of max_connections"
+            description: "Threads connected are above 80 % of max_connections (50). Who holds them: `drills/db/mysql-shell.sh` then `SELECT user, host, command, COUNT(*) FROM information_schema.processlist GROUP BY 1,2,3;`"
+            dashboard: /d/expense-mysql
+
+        # Connection_errors_max_connections: a client was turned away, "Too many connections".
+        - alert: MySQLConnectionsRefused
+          expr: sum by (job) (rate(mysql_global_status_connection_errors_total{error="max_connections"}[5m])) > 0
+          for: 1m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "MySQL refuses connections: max_connections reached"
+            description: "New connections fail with ER_CON_COUNT_ERROR (Too many connections). The backend's requests fail (BackendDBErrors is muted while this fires). `SHOW VARIABLES LIKE 'max_connections'; SHOW PROCESSLIST;` in `drills/db/mysql-shell.sh`."
+            dashboard: /d/expense-mysql
+            logql: '{namespace="expense", container="backend"} | json | err_code="ER_CON_COUNT_ERROR"'
+
+        # Aborted_connects: failed logins (wrong password, unknown user, bad handshake).
+        - alert: MySQLAuthFailures
+          expr: sum by (job) (rate(mysql_global_status_aborted_connects[5m])) > 0.2
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $value | humanize }} failed MySQL logins per second"
+            description: "Someone keeps failing to log in: a wrong password in an app (after a Secret change) or someone guessing. The error log names user and host (logql below)."
+            dashboard: /d/expense-mysql
+            logql: '{namespace="expense", container="mysql"} |= "Access denied"'
+
+        # 4 = 2 x the CPUs MySQL can use. mysql-0 has no CPU limit, so that is the node:
+        # t3.medium = 2 vCPU -> 2 x 2 = 4. More statements running at once than that = they queue for CPU or locks.
+        - alert: MySQLThreadsRunningHigh
+          expr: mysql:threads_running:max > 4
+          # class value; production: for: 3m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $value }} MySQL threads running at once"
+            description: "More statements executing at the same time than MySQL has CPUs for (x2). Long-running or blocked queries: `SHOW FULL PROCESSLIST;` in `drills/db/mysql-shell.sh`, `KILL QUERY <id>` to stop one."
+            dashboard: /d/expense-mysql
+
+        # The processlist collector (min_time=1) gives per command/state the number of threads and
+        # the SUM of their seconds; seconds / threads = their average age, a lower bound of the oldest.
+        - alert: MySQLLongRunningQuery
+          expr: |
+            max by (job, state) (
+              mysql_info_schema_processlist_seconds{command="query"}
+              / (mysql_info_schema_processlist_threads{command="query"} > 0)
+            ) > 60
+          for: 0m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "MySQL queries running for {{ $value | humanizeDuration }} (state {{ $labels.state }})"
+            description: "Statements in state {{ $labels.state }} have been running for over a minute on average. Find them: `SELECT id, user, time, state, LEFT(info, 80) FROM information_schema.processlist WHERE command = 'Query' ORDER BY time DESC;` then `KILL QUERY <id>`."
+            dashboard: /d/expense-mysql
+
+        - alert: MySQLRowLockWaits
+          expr: |
+            sum by (job) (rate(mysql_global_status_innodb_row_lock_waits[5m])) > 0
+            and on (job)
+            mysql:row_lock_wait_avg_seconds:rate5m > 1
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "Statements wait for row locks (average {{ $value | humanizeDuration }})"
+            description: "A transaction holds rows that others need: requests look like a 'slow database' while MySQL's CPU is idle. Who blocks whom: `SELECT * FROM sys.innodb_lock_waits\\G` in `drills/db/mysql-shell.sh`. innodb_lock_wait_timeout (50 s) ends a wait with ER_LOCK_WAIT_TIMEOUT."
+            dashboard: /d/expense-mysql
+            logql: '{namespace="expense", container="backend"} | json | err_code="ER_LOCK_WAIT_TIMEOUT"'
+
+        # innodb_metrics lock_deadlocks (enabled by default in MySQL 8). innodb_print_all_deadlocks
+        # (mysql-config) writes each deadlock's report to the error log.
+        - alert: MySQLDeadlocks
+          expr: sum by (job) (increase(mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total[5m])) > 0
+          for: 0m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $value | humanize }} MySQL deadlock(s) in 5 minutes"
+            description: "Two transactions locked rows in opposite order; MySQL rolled one back (the client gets ER_LOCK_DEADLOCK). The full report, both statements included, is in the error log (logql below) or `SHOW ENGINE INNODB STATUS\\G`."
+            dashboard: /d/expense-mysql
+            logql: '{namespace="expense", container="mysql"} |~ "(?i)deadlock"'
+
+        - alert: MySQLBufferPoolHitLow
+          expr: |
+            mysql:buffer_pool_hit:ratio5m < 0.95
+            and on (job)
+            sum by (job) (rate(mysql_global_status_innodb_buffer_pool_reads[5m])) > 50
+          # class value; production: for: 5m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "Only {{ $value | humanizePercentage }} of InnoDB reads come from memory"
+            description: "Pages are read from disk (EBS) instead of the buffer pool: the working set doesn't fit, or the cache is cold after a restart. `SELECT @@innodb_buffer_pool_size;` and compare with the data size."
+            dashboard: /d/expense-mysql
+
+        # Slow_queries: statements that took longer than long_query_time (0.5 s, mysql-config).
+        # The metric says HOW MANY; the slow log (MySQLSlowQueryLogged) says WHICH, with its trace.
+        - alert: MySQLSlowQueriesHigh
+          expr: mysql:slow_queries:rate2m > 0.2
+          # class value; production: for: 3m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $value | humanize }} slow MySQL queries per second (> 0.5 s)"
+            description: "Which queries: the slow log (logql below; each entry has Query_time, Rows_examined and the request's traceparent -> TraceID (SQL) link). Then EXPLAIN the statement."
+            dashboard: /d/expense-mysql
+            logql: '{namespace="expense", container="slow-log"} |= "Query_time" !~ "User@Host: exporter" !~ "throttle:"'
+
+        # Uptime < 5 minutes = MySQL (re)started. Also fires once after the first deploy.
+        # Mutes the backend's follow-on alerts (inhibitRules in alertmanagerconfig.yaml.tftpl).
+        - alert: MySQLRestarted
+          expr: mysql_global_status_uptime < 300
+          for: 0m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "MySQL restarted {{ $value | humanizeDuration }} ago"
+            description: "The server started less than 5 minutes ago: connections were dropped and the buffer pool is cold. Why: `kubectl -n expense describe pod mysql-0` (OOMKilled? evicted? deleted?) and the previous log `kubectl -n expense logs mysql-0 -c mysql --previous`."
+            dashboard: /d/expense-mysql
+
+        # Every connection of a backend pod is in use AND requests are queued for one.
+        - alert: BackendDBPoolExhausted
+          expr: |
+            max by (job, pod) (db_pool_waiting_requests{job="backend"}) > 0
+            and on (job, pod)
+            (max by (job, pod) (db_pool_connections{job="backend", state="in_use"}) >= on (job, pod) max by (job, pod) (db_pool_size{job="backend"}))
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "Backend {{ $labels.pod }}: all DB connections busy, {{ $value }} requests waiting"
+            description: "The app queues for its own pool: MySQL itself can be idle (check MySQL connections on Expense / MySQL). Slow queries holding connections, a connection leak, or DB_POOL_SIZE too small for the load. In a trace: a gap BEFORE the mysql2 span."
+            dashboard: /d/expense-mysql
+            traceql: '{ resource.service.name = "expense-backend" && kind = server && duration > 500ms }'
+
+        - alert: BackendDBPoolWaitHigh
+          expr: backend:db_pool_acquire_seconds:avg2m > 0.1
+          # class value; production: for: 3m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "Backend waits {{ $value | humanizeDuration }} on average for a DB connection"
+            description: "Time spent waiting for a pool connection before the query even starts (db_wait_ms in the backend log). A leak shows as a slow climb of 'in use' on Expense / MySQL -> Backend pool."
+            dashboard: /d/expense-mysql
+            logql: '{namespace="expense", container="backend"} | json | db_wait_ms > 100'
+
+        # db_errors_total has a fixed set of codes (backend src/metrics/db.js); other = anything else.
+        - alert: BackendDBErrors
+          expr: sum by (job, code) (rate(db_errors_total{job="backend"}[5m])) > 0.1
+          # class value; production: for: 2m
+          for: 1m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "Backend DB errors: {{ $labels.code }} ({{ $value | humanize }}/s)"
+            description: "Database calls fail with {{ $labels.code }}. ER_CON_COUNT_ERROR = MySQL full, ER_ACCESS_DENIED_ERROR = wrong password, ETIMEDOUT / ECONNREFUSED = can't reach MySQL, ER_LOCK_WAIT_TIMEOUT / ER_LOCK_DEADLOCK = locks, POOL_QUEUE_LIMIT = the app's own pool queue is full."
+            dashboard: /d/expense-mysql
+            logql: '{namespace="expense", container="backend"} | json | err_code!=""'

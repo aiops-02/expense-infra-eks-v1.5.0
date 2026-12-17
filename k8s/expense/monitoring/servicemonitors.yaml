@@ -1,0 +1,74 @@
+# ServiceMonitors: tell Prometheus which Services to scrape.
+# Applied by Terraform (k8s-expense.tf).
+#
+# A chain of label matches, each of which can break with NO error message:
+#   Prometheus (serviceMonitorSelector: release=kps)
+#     -> ServiceMonitor (label release: kps; selector app.kubernetes.io/name; port NAME "metrics")
+#       -> Service (selector) -> EndpointSlice -> pods
+# The resulting job label is the Service name: backend, frontend, mysql.
+# Prometheus -> Status -> Targets shows them as serviceMonitor/expense/<name>/0.
+#
+# They live in namespace expense, next to the Services they select: owned by the expense team.
+
+# Backend: the app's own metrics server (:9101, http_requests_total, histograms).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: backend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: expense
+    release: kps   # without it Prometheus silently ignores this object
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  namespaceSelector:
+    matchNames: [expense]
+  endpoints:
+    - port: metrics # Service port NAME, not number
+      path: /metrics
+      interval: 15s
+---
+# Frontend: the nginx-exporter sidecar (:9113, nginx_up, connections).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: frontend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: expense
+    release: kps
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+  namespaceSelector:
+    matchNames: [expense]
+  endpoints:
+    - port: metrics # Service port NAME, not number
+      path: /metrics
+      interval: 15s
+---
+# MySQL: the mysqld-exporter sidecar (:9104, mysql_up, connections, queries).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mysql
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+    release: kps
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+  namespaceSelector:
+    matchNames: [expense]
+  endpoints:
+    - port: metrics # Service port NAME, not number
+      path: /metrics
+      interval: 15s

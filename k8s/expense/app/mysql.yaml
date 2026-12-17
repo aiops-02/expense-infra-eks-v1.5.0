@@ -1,0 +1,306 @@
+# MySQL: one pod (mysql-0) with its own EBS volume, plus two sidecars:
+#   mysqld-exporter  metrics (global status, perf_schema statement digests, processlist, InnoDB)
+#   slow-log         streams the slow query log FILE to stdout, so Alloy ships it to Loki
+# Applied by Terraform (k8s-expense.tf), first of the app.  Secrets: secrets.yaml (lab values).
+#
+# Labels on every object: app.kubernetes.io/name (what selectors match on) and
+# app.kubernetes.io/part-of: expense (to list the whole app: kubectl get all -l app.kubernetes.io/part-of=expense).
+
+# Headless Service (clusterIP: None): no virtual IP. "mysql" resolves straight to
+# the pod IP of mysql-0, which is what a StatefulSet needs for a stable DNS name.
+# The backend connects to host "mysql".
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+    # Port NAME "metrics": the ServiceMonitor mysql finds the sidecar by this name.
+    - name: metrics
+      port: 9104
+      targetPort: metrics
+---
+# The MySQL user 'exporter' that the mysqld-exporter sidecar logs in with, created at MySQL INIT
+# (first start of an empty volume), not by a Job: a Job that deletes itself
+# (ttlSecondsAfterFinished) would show up as drift in every terraform plan.
+#
+# Mounted with subPath as ONE file into /docker-entrypoint-initdb.d/: it is added next to
+# the image's own 10-expense.sh (database, app user, schema), which a directory mount would
+# hide. The entrypoint runs the files in name order, so zz-... runs last.
+# 10-expense.sh creates 'exporter'@'127.0.0.1' only if EXPORTER_PASSWORD is set on the mysql
+# container: it is NOT set (below), so this file is the only place the user is made.
+# '%' also covers the sidecar's 127.0.0.1 connection.
+#
+# The password is a lab value and must equal EXPORTER_PASSWORD and password= in
+# secrets.yaml (mysql-credentials, mysql-exporter-cnf). No ' in it.
+# Changing it later needs a new volume: kubectl -n expense delete pvc data-mysql-0 (empty database).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-initdb
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+data:
+  zz-exporter-user.sql: |
+    CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY 'ExpenseExporter@123' WITH MAX_USER_CONNECTIONS 3;
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%';
+---
+# Lab server settings. Mounted with subPath as ONE file into /etc/mysql/conf.d/: the image is
+# FROM the official mysql:8.4, whose /etc/my.cnf ends with "!includedir /etc/mysql/conf.d/",
+# so this file is read at every start and the files already in conf.d stay visible.
+# zz- sorts last, so these values win. Changing them: edit here, then restart mysql-0
+# (kubectl -n expense rollout restart statefulset mysql).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-config
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+data:
+  zz-lab.cnf: |
+    [mysqld]
+    # ---- Slow query log (owned by the app team). File on an emptyDir, streamed by the slow-log sidecar.
+    slow_query_log                         = ON
+    slow_query_log_file                    = /var/log/mysql-slow/slow.log
+    # seconds; lab value (production often 1-2 s)
+    long_query_time                        = 0.5
+    # MySQL 8: more fields per entry (Thread_id, Errno, Bytes_sent, Start/End ...)
+    log_slow_extra                         = ON
+    # useful in a lab, noisy in production
+    log_queries_not_using_indexes          = ON
+    # at most 10 such entries per minute
+    log_throttle_queries_not_using_indexes = 10
+    # Statements that examine fewer rows are not logged at all (no-index AND slow ones). 1000, not 100:
+    # mysqld-exporter's own innodb_metrics query reads 314 rows without an index every scrape and
+    # filled the slow log (~210 entries/hour, MySQLSlowQueryLogged firing all the time). Dynamic:
+    # SET GLOBAL min_examined_row_limit = 1000 applies it without a restart.
+    min_examined_row_limit                 = 1000
+    # ---- Error log: stays on stderr (container log). More detail for the drills.
+    # 3 = errors, warnings and notes (e.g. "Access denied", aborted connections)
+    log_error_verbosity                    = 3
+    # every deadlock's details go to the error log, not only the last one
+    innodb_print_all_deadlocks             = ON
+    # ---- Limits (small on purpose: the connection drills hit it quickly)
+    max_connections                        = 50
+    # ---- Memory: a known budget, not defaults. The container's request/limit (StatefulSet below)
+    # are sized from it: buffer pool 256M + performance_schema ~150-250M + 50 connections x a few MB
+    # + log buffer and caches = about 600-750M -> request 768Mi, limit 1536Mi.
+    # Buffer pool: was the 128M default. D13 shrinks it at runtime; drills/db/restore-mysql.sh puts
+    # back exactly this value (268435456).
+    innodb_buffer_pool_size                = 256M
+    # redo log buffer: a transaction's changes wait here before the log write
+    innodb_log_buffer_size                 = 16M
+    # in-memory temporary tables (GROUP BY, ORDER BY): bigger ones go to disk
+    tmp_table_size                         = 32M
+    max_heap_table_size                    = 32M
+    # statement digests for mysqld-exporter (default ON in MySQL 8; set to make it explicit). It costs
+    # memory: performance_schema allocates its tables (digests, events_statements_*) as it fills.
+    performance_schema                     = ON
+    # digest and SQL text kept per statement: caps performance_schema's per-statement memory
+    performance_schema_max_digest_length   = 1024
+    performance_schema_max_sql_text_length = 1024
+---
+# StatefulSet: a fixed pod name (mysql-0) and a PVC per pod (data-mysql-0) that
+# survives pod restarts. Delete the pod and it comes back on the same EBS volume.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+spec:
+  serviceName: mysql   # the headless Service above
+  replicas: 1
+  # terraform destroy deletes the StatefulSet: its PVC data-mysql-0 (and the EBS volume) go with it.
+  # Scaling to 0 (drill 08) keeps the data.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Retain
+  # Selectors are immutable: match on the name label only.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mysql
+        app.kubernetes.io/part-of: expense
+      annotations:
+        # sha256 of mysql-config above. Terraform replaces the placeholder (terraform/k8s-expense.tf,
+        # local.mysql_config_hash): MySQL reads its config only at start, so a changed config = a
+        # changed pod template = mysql-0 restarts (a short outage; MySQLRestarted fires on purpose).
+        config-hash: CONFIG_HASH_SET_BY_TERRAFORM
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mysql
+          image: joindevops/expense-mysql:eks-1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mysql
+              containerPort: 3306
+          # Read ONLY on the first start of an empty volume: the image's
+          # /docker-entrypoint-initdb.d/10-expense.sh creates DB expense, the app
+          # user DB_USER/DB_PASSWORD and the schema. Changing them later needs a new PVC.
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: MYSQL_ROOT_PASSWORD
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_PASSWORD
+          # Ready only when the real server answers over TCP: during first-start
+          # initialisation the image runs a socket-only server, so this stays
+          # false until the schema is in place. Password via MYSQL_PWD, not argv.
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Seen 2026-12-16 under the normal k6 journey, no drill: peaks of 474-508 MiB, then OOMKilled
+          # at the old 512Mi limit (4 restarts in ~3 h; each one failed ~14 % of requests and fired
+          # MySQLRestarted + PodOOMKilled). The request is what the scheduler counts: 768Mi = the
+          # mysql-config budget above (~600-750M) + headroom. The limit is what the kernel enforces:
+          # 1536Mi = 3x the old limit, OOM only if something is really wrong. ContainerMemoryNearLimit
+          # (90 % of the limit) stays quiet at the expected ~750Mi. No cpu limit: throttling a database
+          # makes every query slower. Nodes: monitoring/versions.md "Resource requests budget".
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              memory: 1536Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            # One file added to the folder (subPath), not a directory mount over it.
+            - name: initdb
+              mountPath: /docker-entrypoint-initdb.d/zz-exporter-user.sql
+              subPath: zz-exporter-user.sql
+              readOnly: true
+            # Lab settings (ConfigMap mysql-config), one file added to conf.d.
+            - name: config
+              mountPath: /etc/mysql/conf.d/zz-lab.cnf
+              subPath: zz-lab.cnf
+              readOnly: true
+            # mysqld writes the slow log here; the slow-log sidecar reads it.
+            - name: slow-log
+              mountPath: /var/log/mysql-slow
+
+        # Sidecar: same pod, same network. It logs in as 'exporter' with the
+        # .my.cnf from Secret mysql-exporter-cnf. host=127.0.0.1 there forces TCP
+        # over loopback: "localhost" would make the client look for a unix socket
+        # the sidecar doesn't have. The user is created at init (ConfigMap mysql-initdb).
+        - name: mysqld-exporter
+          image: prom/mysqld-exporter:v0.21.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.my-cnf=/etc/mysqld-exporter/.my.cnf
+            # MySQL's OWN time per statement digest (server side: parse + execute + lock wait,
+            # no network): mysql_perf_schema_events_statements_total / _seconds_total,
+            # labels schema, digest, digest_text. Top 50 digests by time keeps the series count low.
+            - --collect.perf_schema.eventsstatements
+            - --collect.perf_schema.eventsstatements.limit=50
+            - --collect.perf_schema.eventsstatements.digest_text_limit=120
+            # Threads by command and state, only those in a state for >= 1 s:
+            # mysql_info_schema_processlist_threads / _seconds (long-running queries).
+            - --collect.info_schema.processlist
+            - --collect.info_schema.processlist.min_time=1
+            # InnoDB counters (row lock waits, deadlocks, buffer pool ...): mysql_info_schema_innodb_metrics_*
+            - --collect.info_schema.innodb_metrics
+          ports:
+            - name: metrics
+              containerPort: 9104
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: exporter-cnf
+              mountPath: /etc/mysqld-exporter
+              readOnly: true
+
+        # Streaming sidecar: the standard way to get a log that an app writes to a FILE into
+        # the container log pipeline. Alloy only reads stdout/stderr.
+        # busybox tail -F waits until mysqld creates the file and follows it across truncation.
+        # Don't create (touch) the file here: a root-owned file would stop mysqld (uid 999)
+        # from writing to it. Loki: {namespace="expense", container="slow-log"}; Alloy joins
+        # the ~5 lines of one entry into one log line (stage.multiline, config.alloy).
+        # No rotation in the lab: drills/db/reset-slow-log.sh truncates + FLUSH SLOW LOGS;
+        # the emptyDir is capped at 200Mi (over it, the kubelet evicts the pod).
+        - name: slow-log
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          args: ["tail", "-n", "+1", "-F", "/var/log/mysql-slow/slow.log"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: slow-log
+              mountPath: /var/log/mysql-slow
+              readOnly: true
+      volumes:
+        - name: exporter-cnf
+          secret:
+            secretName: mysql-exporter-cnf
+        - name: initdb
+          configMap:
+            name: mysql-initdb
+        - name: config
+          configMap:
+            name: mysql-config
+        # Pod-lifetime folder for the slow log (a new pod starts with an empty log).
+        - name: slow-log
+          emptyDir:
+            sizeLimit: 200Mi
+  # One PVC per pod: data-mysql-0, gp3 (Terraform StorageClass, WaitForFirstConsumer).
+  # Deleted with the StatefulSet (persistentVolumeClaimRetentionPolicy above). By hand:
+  # kubectl -n expense delete pvc data-mysql-0 frees the EBS volume (next start = empty database).
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: mysql
+          app.kubernetes.io/part-of: expense
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 5Gi

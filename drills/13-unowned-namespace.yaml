@@ -1,0 +1,36 @@
+# Drill 13: a namespace WITHOUT the label team, with the crash loop of drill 01 in it.
+# Nobody owns it, so its alerts have no team label and go to the platform.
+# Expect: NamespaceWithoutOwner and PodCrashLooping (no team) in #platform-alerts after 2-3 min.
+# Look:   Grafana Platform / Pod health, "Namespace owners" (sandbox-a: unowned, red)
+#         kubectl get namespace -L team
+# Undo:   kubectl delete -f drills/13-unowned-namespace.yaml   (deletes the namespace)
+#         or give it an owner: kubectl label namespace sandbox-a team=expense
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-a
+  # No label `team`: nobody owns it.
+  labels: { drill: "true" }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drill-13-crashloop
+  namespace: sandbox-a
+  labels: { drill: "true", app.kubernetes.io/name: drill-13-crashloop }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: drill-13-crashloop }
+  template:
+    metadata:
+      labels: { drill: "true", app.kubernetes.io/name: drill-13-crashloop }
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          # Starts, can't find its config, exits 1: Kubernetes restarts it with a growing back-off.
+          command: ["sh", "-c", "echo starting; sleep 5; echo \"FATAL: DB_URL not set\"; exit 1"]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 32Mi }

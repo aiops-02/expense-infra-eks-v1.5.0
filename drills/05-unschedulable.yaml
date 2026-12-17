@@ -1,0 +1,18 @@
+# Drill 05: asks for 16 CPUs; the nodes have 2 each -> Pending, FailedScheduling.
+# Expect: PodUnschedulable in #expense-alerts after 2-3 min.
+# Look:   kubectl -n expense describe pod drill-05-unschedulable   (0/2 nodes are available: Insufficient cpu)
+# Undo:   kubectl delete -f drills/05-unschedulable.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill-05-unschedulable
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-05-unschedulable }
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+      resources:
+        requests: { cpu: "16", memory: 16Mi }
+        limits: { memory: 32Mi }

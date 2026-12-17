@@ -1,0 +1,58 @@
+# Drill seed: user drill-user@lab.local with ~300,000 expenses, so a missing index hurts (D03, D13)
+# and GET /api/expenses/export returns its full 50,000-row cap (D12: ~4.2 MB CSV, ~12 MB JSON).
+#   kubectl apply -f drills/db/seed.yaml && kubectl -n expense logs -f job/drill-db-seed
+# Undo: drills/db/unseed.yaml.
+#
+# 1. initContainer signup: creates the user through the API (the app hashes the password);
+#    409 = already there, fine. Lab password, used only for this throwaway user.
+# 2. seed: inserts the rows with one INSERT ... SELECT over a recursive CTE (fast: one statement).
+#    Schema (expense-mysql migrations 003): expenses(user_id, category_id, amount > 0, description,
+#    expense_date), indexes idx_expenses_user, idx_expenses_user_date, idx_expenses_category.
+#    Runs as root with the password from Secret mysql-credentials (env, never printed).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: drill-db-seed
+  namespace: expense
+  labels: { drill: "true", app.kubernetes.io/name: drill-db-seed }
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels: { drill: "true", app.kubernetes.io/name: drill-db-seed }
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: signup
+          image: curlimages/curl:8.11.1
+          command: ["sh", "-c"]
+          args:
+            - |
+              code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+                -d '{"email":"drill-user@lab.local","password":"DrillUser@12345","displayName":"drill user"}' \
+                http://backend.expense.svc.cluster.local:8080/api/auth/signup)
+              echo "signup: HTTP $code"
+              [ "$code" = 201 ] || [ "$code" = 409 ]
+          resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 32Mi } }
+      containers:
+        - name: seed
+          image: mysql:8.4.13
+          command: ["sh", "-c"]
+          args:
+            - |
+              export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"
+              mysql -h mysql -uroot expense <<'SQL'
+              SET SESSION cte_max_recursion_depth = 300000;
+              SET @uid = (SELECT id FROM users WHERE email = 'drill-user@lab.local');
+              SET @cat = (SELECT MIN(id) FROM categories WHERE user_id IS NULL);
+              DELETE FROM expenses WHERE user_id = @uid;
+              INSERT INTO expenses (user_id, category_id, amount, description, expense_date)
+              WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 300000)
+              SELECT @uid, @cat, 1 + (n % 500), CONCAT('drill seed ', n), CURDATE() - INTERVAL (n % 730) DAY FROM seq;
+              ANALYZE TABLE expenses;
+              SELECT @uid AS drill_user_id, COUNT(*) AS expenses FROM expenses WHERE user_id = @uid;
+              SQL
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: mysql-credentials, key: MYSQL_ROOT_PASSWORD } }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 256Mi } }

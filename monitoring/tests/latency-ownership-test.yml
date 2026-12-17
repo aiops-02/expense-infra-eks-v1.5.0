@@ -1,0 +1,83 @@
+# promtool unit tests for the PrometheusRule latency-ownership (k8s/platform/rules/latency-ownership.yaml).
+#
+# scripts/check.sh extracts the spec first, then runs them; by hand, from the repo root:
+#   mkdir -p monitoring/tests/rendered
+#   yq '.spec' k8s/platform/rules/latency-ownership.yaml > monitoring/tests/rendered/latency-ownership.yaml
+#   cd monitoring/tests && promtool test rules latency-ownership-test.yml
+#
+# The point of the rule: SAME symptom (slow DB calls in the backend), DIFFERENT owner.
+#   network delay (drill T4)   client time up, server time flat  -> DBNetworkGapHigh (platform)
+#   slow query/lock (T5, D03)  client AND server time up         -> no DBNetworkGapHigh
+#                                                                  (BackendDBTimeHigh, expense team)
+# Counters grow per minute: 600 queries; *_sum grows by 600 x the average time.
+rule_files:
+  - rendered/latency-ownership.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ------------------------------------------------------------------ healthy: 4 ms client, 3 ms server
+  - interval: 1m
+    input_series:
+      - series: 'db_query_duration_seconds_sum{job="backend", namespace="expense", pod="backend-1", operation="select"}'
+        values: '0+2.4x20'
+      - series: 'db_query_duration_seconds_count{job="backend", namespace="expense", pod="backend-1", operation="select"}'
+        values: '0+600x20'
+      - series: 'mysql_perf_schema_events_statements_seconds_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}'
+        values: '0+1.8x20'
+      - series: 'mysql_perf_schema_events_statements_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}'
+        values: '0+600x20'
+    promql_expr_test:
+      - expr: round(expense:db_query_client_seconds:avg2m * 1000)
+        eval_time: 15m
+        exp_samples: [{ labels: '{}', value: 4 }]
+      - expr: round(expense:db_statement_server_seconds:avg2m * 1000)
+        eval_time: 15m
+        exp_samples: [{ labels: '{}', value: 3 }]
+    alert_rule_test:
+      - { eval_time: 15m, alertname: DBNetworkGapHigh, exp_alerts: [] }
+
+  # ------------------------------------------------------------------ T4: +30 ms on the path to MySQL
+  # From minute 5 each query takes 34 ms at the client; MySQL still needs 3 ms.
+  - interval: 1m
+    input_series:
+      - series: 'db_query_duration_seconds_sum{job="backend", namespace="expense", pod="backend-1", operation="select"}'
+        values: '0+2.4x5 12+20.4x15'
+      - series: 'db_query_duration_seconds_count{job="backend", namespace="expense", pod="backend-1", operation="select"}'
+        values: '0+600x20'
+      - series: 'mysql_perf_schema_events_statements_seconds_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}'
+        values: '0+1.8x20'
+      - series: 'mysql_perf_schema_events_statements_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}'
+        values: '0+600x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DBNetworkGapHigh
+        exp_alerts: [] # minute 6: the 2m average is still below 20 ms
+      - eval_time: 7m
+        alertname: DBNetworkGapHigh
+        exp_alerts: [] # gap above 20 ms from minute 7 (2m window): pending (for: 1m, class value); firing from 8m,
+                       # 3 minutes after the delay started (a 5m window and for: 5m took ~9)
+      - eval_time: 16m
+        alertname: DBNetworkGapHigh
+        exp_alerts:
+          - exp_labels: { severity: warning, team: platform, namespace: monitoring }
+            exp_annotations:
+              summary: "expense app (expense/backend -> expense/mysql-0): the network path adds 31ms per query"
+              description: "About the expense app's database calls (namespace expense, backend pods -> mysql-0); the label namespace=monitoring only routes it to the platform team. The backend waits much longer for each query than MySQL spends on it: the time is lost between the pods (network, node, kube-proxy), not in SQL. Dashboard: Expense / Request journey (/d/expense-journey). Confirm there: the backend->DB segment grows while MySQL server time stays flat; a mysql2 span in Tempo is long while the slow log is empty. Check the nodes of backend and mysql-0: `kubectl -n expense get pods -o wide`, `kubectl get nodes`."
+              dashboard: /d/expense-journey
+              traceql: '{ resource.service.name = "expense-backend" && span.db.system.name = "mysql" && duration > 20ms }'
+
+  # ------------------------------------------------------------------ T5: a lock makes MySQL itself slow
+  # Client 64 ms, server 62 ms: slow, but NOT the path. This alert stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'db_query_duration_seconds_sum{job="backend", namespace="expense", pod="backend-1", operation="select"}'
+        values: '0+38.4x20'
+      - series: 'db_query_duration_seconds_count{job="backend", namespace="expense", pod="backend-1", operation="select"}'
+        values: '0+600x20'
+      - series: 'mysql_perf_schema_events_statements_seconds_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}'
+        values: '0+37.2x20'
+      - series: 'mysql_perf_schema_events_statements_total{job="mysql", namespace="expense", pod="mysql-0", schema="expense", digest="abc", digest_text="SELECT ..."}'
+        values: '0+600x20'
+    alert_rule_test:
+      - { eval_time: 16m, alertname: DBNetworkGapHigh, exp_alerts: [] }

@@ -1,0 +1,133 @@
+# promtool unit tests for the PrometheusRule expense-rules
+# (k8s/expense/monitoring/rules/expense-rules.yaml).
+#
+# promtool can't read a PrometheusRule object, so extract its spec first. From the repo root:
+#   mkdir -p monitoring/tests/rendered
+#   yq '.spec' k8s/expense/monitoring/rules/expense-rules.yaml > monitoring/tests/rendered/expense-rules.yaml
+#   promtool check rules monitoring/tests/rendered/expense-rules.yaml
+#   promtool test rules monitoring/tests/expense-rules-test.yml
+# (monitoring/tests/rendered/ is git-ignored.)
+#
+# Every alert must carry team: expense (routing to #expense-alerts). OOMKilled and
+# memory-near-limit moved to the generic pod-health rules: pod-health-test.yml.
+rule_files:
+  - rendered/expense-rules.yaml
+
+evaluation_interval: 30s
+
+tests:
+  # ---------------------------------------------------------------- SLO fast burn
+  # Same story as the VM v1.4 test: 10 req/s of good traffic all the time. At
+  # minute 90 MySQL "dies" and 2.5 req/s of 5xx start; at minute 180 it is
+  # fixed. Health checks fail hard (100 req/s of 503) but must be IGNORED by
+  # the SLI (valid traffic excludes /api/health.*).
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="backend", namespace="expense", pod="backend-abc", route="/api/expenses", method="GET", status_code="200"}'
+        values: '0+600x210'
+      - series: 'http_requests_total{job="backend", namespace="expense", pod="backend-abc", route="/api/expenses", method="GET", status_code="500"}'
+        values: '0x90 150+150x89 13500x30'
+      - series: 'http_requests_total{job="backend", namespace="expense", pod="backend-abc", route="/api/health/ready", method="GET", status_code="503"}'
+        values: '0+6000x210'
+
+    promql_expr_test:
+      # 5m window at 120m: 2.5 bad / 12.5 total = 20% errors -> burn 0.2 / 0.005 = 40
+      - expr: round(slo:availability:burn_rate5m, 0.01)
+        eval_time: 120m
+        exp_samples:
+          - labels: '{}'
+            value: 40
+      # 1h window at 120m: 4500 bad / 40500 total = 11.1% -> burn 22.22
+      - expr: round(slo:availability:burn_rate1h, 0.01)
+        eval_time: 120m
+        exp_samples:
+          - labels: '{}'
+            value: 22.22
+      # Both windows above 14.4x since ~109m (1h) -> pending, then firing after for: 2m.
+      - expr: ALERTS{alertname="AvailabilitySLOFastBurn", alertstate="firing"}
+        eval_time: 120m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AvailabilitySLOFastBurn", alertstate="firing", severity="critical", slo="availability", team="expense"}'
+            value: 1
+
+      # 15d group. The test data is 3.5 hours, so [15d] sees all of it: the
+      # arithmetic is what is checked. At 180m: good 600/min x 180 = 108000,
+      # bad 150/min x 90 = 13500 (health checks excluded), total 121500.
+      - expr: sli:availability:errors:increase15d
+        eval_time: 180m
+        exp_samples:
+          - labels: 'sli:availability:errors:increase15d'
+            value: 13500
+      - expr: sli:availability:requests:increase15d
+        eval_time: 180m
+        exp_samples:
+          - labels: 'sli:availability:requests:increase15d'
+            value: 121500
+      # 13500 / 121500 = 11.1% errors -> burn 22.22 -> 30-day budget spent 11.11
+      - expr: round(slo:availability:burn_rate15d, 0.01)
+        eval_time: 180m
+        exp_samples:
+          - labels: '{}'
+            value: 22.22
+      - expr: round(slo:availability:budget_spent_15d:ratio, 0.01)
+        eval_time: 180m
+        exp_samples:
+          - labels: '{}'
+            value: 11.11
+      # budget_spent_15d = burn_rate15d * 0.5, exactly
+      - expr: slo:availability:budget_spent_15d:ratio - slo:availability:burn_rate15d * 0.5
+        eval_time: 180m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      # 15-day burn far above 1 for longer than for: 5m -> AvailabilitySLO15dOverBudget fires.
+      - expr: ALERTS{alertname="AvailabilitySLO15dOverBudget", alertstate="firing"}
+        eval_time: 180m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AvailabilitySLO15dOverBudget", alertstate="firing", severity="warning", slo="availability", team="expense"}'
+            value: 1
+
+    alert_rule_test:
+      # 10 minutes into the outage the 1h window is still only 8x: no page yet.
+      - eval_time: 100m
+        alertname: AvailabilitySLOFastBurn
+        exp_alerts: []
+      # 80 minutes in: both windows are fully inside the outage (20% errors),
+      # so the 1h burn has settled at 40x and the summary text is stable.
+      - eval_time: 170m
+        alertname: AvailabilitySLOFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: availability
+              team: expense
+            exp_annotations:
+              summary: "Availability budget burning 40x (1h window)"
+              description: "Over 14.4x burn on both 1h and 5m windows: about 2% of the 30-day error budget is spent every hour. Users are getting 5xx now."
+      # Fixed at 180m: by 195m the 5m window has no errors, so the pair is
+      # false and the alert resolves (the 1h window alone is not enough).
+      - eval_time: 195m
+        alertname: AvailabilitySLOFastBurn
+        exp_alerts: []
+
+  # ---------------------------------------------------------------- BackendDown
+  # No healthy backend target for 2 minutes. absent() of a comparison has no labels:
+  # only the rule's own. The live alert also carries
+  # namespace="expense": the Operator adds it (enforced namespace label), promtool does not.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="backend", namespace="expense", pod="backend-abc"}'
+        values: '1x4 0x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BackendDown
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BackendDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: expense
+            exp_annotations:
+              summary: "No backend pod can be scraped (job backend)"
+              description: "Prometheus has not scraped any healthy backend target for 2 minutes. Check `kubectl -n expense get pods -l app.kubernetes.io/name=backend`."

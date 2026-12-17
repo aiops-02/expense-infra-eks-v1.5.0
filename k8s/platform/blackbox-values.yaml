@@ -1,0 +1,55 @@
+# prometheus-blackbox-exporter values (release blackbox, namespace monitoring). Applied by Terraform
+# (helm_release.blackbox). Chart version: var.blackbox_chart_version. Service:
+# blackbox-exporter.monitoring.svc:9115. The probe jobs themselves are the expense team's
+# ScrapeConfigs in k8s/expense/monitoring/scrapeconfigs.yaml.tftpl.
+
+# Not listed in the chart's values.yaml, but supported by its _helpers.tpl.
+fullnameOverride: blackbox-exporter
+
+serviceMonitor:
+  selfMonitor:
+    enabled: true # scrape the exporter's own metrics
+    labels:
+      release: kps
+
+resources:
+  requests: { cpu: 10m, memory: 32Mi }
+  limits: { memory: 64Mi }
+
+config:
+  modules:
+    https_2xx:
+      prober: http
+      timeout: 5s
+      http:
+        preferred_ip_protocol: ip4
+        follow_redirects: true
+        fail_if_not_ssl: true
+        tls_config:
+          insecure_skip_verify: false
+        valid_status_codes: [] # empty = any 2xx
+
+    http_redirects_to_https:
+      prober: http
+      timeout: 5s
+      http:
+        preferred_ip_protocol: ip4
+        follow_redirects: false
+        valid_status_codes: [301, 302, 308]
+        fail_if_header_not_matches:
+          - header: Location
+            regexp: '^https://'
+
+    http_2xx_internal:
+      prober: http
+      timeout: 5s
+      http:
+        preferred_ip_protocol: ip4
+        follow_redirects: false
+        valid_status_codes: [200]
+
+    tcp_connect:
+      prober: tcp
+      timeout: 5s
+      tcp:
+        preferred_ip_protocol: ip4
