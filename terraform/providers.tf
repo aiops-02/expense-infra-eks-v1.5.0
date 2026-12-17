@@ -63,3 +63,12 @@ provider "kubectl" {
     args        = ["eks", "get-token", "--cluster-name", module.eks.cluster_name, "--region", var.aws_region]
   }
 }
+
+# v1.5.0: Grafana's HTTP API through the ALB (https://grafana.<domain>, admin_cidrs only), with the
+# committed lab admin login (k8s/platform/grafana-admin.yaml, read in aiops-agent.tf). Used only to
+# create the AIOps agent's Viewer service account; nothing connects at plan time when it has no
+# resources to refresh (first apply: Grafana does not exist yet).
+provider "grafana" {
+  url  = "https://${local.fqdns.grafana}"
+  auth = "${local.grafana_admin["admin-user"]}:${local.grafana_admin["admin-password"]}"
+}

@@ -30,6 +30,16 @@ terraform {
       source  = "hashicorp/time"
       version = "~> 0.13"
     }
+    # v1.5.0, AIOps agent (aiops-agent.tf): the agent's Grafana Viewer service account and token.
+    grafana = {
+      source  = "grafana/grafana"
+      version = "~> 5.3"
+    }
+    # random_password.aiops_webhook: the Alertmanager -> agent bearer token.
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.9"
+    }
   }
 
   # Local state on purpose: one student, one stack, applied and destroyed every class.

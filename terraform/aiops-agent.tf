@@ -1,0 +1,232 @@
+# AIOps agent (v1.5.0): everything it needs, gated by var.enable_aiops_agent.
+# Spec: docs/aiops-agent.md. Least privilege: every grant below is read-only, except the four write
+# paths the agent has by design: one Slack incoming webhook, commits to the incidents repo (GitHub
+# token, not AWS), Bedrock model inference, and its own PVC.
+#
+# Order on apply:
+#   IAM role + Pod Identity association, webhook token, Secret, Grafana service account
+#   -> RBAC -> PVC/Deployment/Service (after kps, the association and the Secret)
+#   -> NetworkPolicy -> ServiceMonitor/PrometheusRule (CRDs from kps).
+# The Alertmanager side (receiver + route) is in kps-values.yaml.tftpl, its token in
+# kubernetes_secret_v1.alertmanager (k8s-platform.tf).
+
+locals {
+  aiops_count = var.enable_aiops_agent ? 1 : 0
+
+  # Grafana admin login: the same committed lab Secret Grafana itself uses (not typed twice).
+  grafana_admin = yamldecode(file("${local.k8s_dir}/platform/grafana-admin.yaml")).stringData
+
+  # Bedrock models the agent may call: the primary and, if set, the refusal fallback.
+  aiops_models = compact([var.bedrock_model_id, var.bedrock_fallback_model_id])
+
+  aiops_secret_data = {
+    "webhook-token"          = try(random_password.aiops_webhook[0].result, "")
+    "slack-webhook-url"      = var.slack_webhook_aiops
+    "github-read-token"      = var.github_read_token
+    "github-incidents-token" = var.github_incidents_token
+    "grafana-token"          = try(grafana_service_account_token.aiops_agent[0].key, "")
+  }
+
+  aiops_deployment = templatefile("${local.k8s_dir}/platform/aiops-agent/deployment.yaml.tftpl", {
+    image              = var.aiops_agent_image
+    region             = var.aws_region
+    model_id           = var.bedrock_model_id
+    fallback_model_id  = var.bedrock_fallback_model_id
+    bedrock_base_url   = var.bedrock_base_url
+    effort             = var.aiops_effort
+    group_wait_seconds = var.aiops_group_wait_seconds
+    watch_minutes      = var.aiops_watch_minutes
+    max_incident_hours = var.aiops_max_incident_hours
+    daily_token_budget = var.aiops_daily_token_budget
+    github_org         = var.github_org
+    incidents_repo     = var.incidents_repo
+    github_read_repos  = jsonencode(var.github_read_repos)
+    grafana_public_url = "https://${local.fqdns.grafana}"
+    redact_emails      = var.aiops_redact_emails ? "true" : "false"
+    # A new secret value or setting rolls the pod (secrets are files, read at start).
+    config_hash = sha256(jsonencode([
+      local.aiops_secret_data, var.aiops_agent_image, var.bedrock_model_id, var.bedrock_fallback_model_id,
+    ]))
+  })
+}
+
+# ---- AWS: IAM role for the agent's pods (EKS Pod Identity, no access keys) -----------------
+
+resource "aws_iam_role" "aiops_agent" {
+  count = local.aiops_count
+
+  name               = "${var.cluster_name}-aiops-agent"
+  assume_role_policy = data.aws_iam_policy_document.pod_identity_trust.json
+}
+
+data "aws_iam_policy_document" "aiops_agent" {
+  # Bedrock (Claude in Amazon Bedrock, endpoint bedrock-mantle): create inference requests, nothing else.
+  # The AWS Service Authorization Reference ("Amazon Bedrock Powered by AWS Mantle", prefix bedrock-mantle)
+  # defines CreateInference on resource type `project` (arn:aws:bedrock-mantle:<region>:<account>:project/<id>)
+  # with the condition key bedrock-mantle:Model. So: any project of this account in this region, and
+  # only the listed model IDs (monitoring/versions.md "AIOps agent").
+  statement {
+    sid       = "InferenceOnListedModelsOnly"
+    actions   = ["bedrock-mantle:CreateInference"]
+    resources = ["arn:${data.aws_partition.current.partition}:bedrock-mantle:${var.aws_region}:${data.aws_caller_identity.current.account_id}:project/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "bedrock-mantle:Model"
+      values   = local.aiops_models
+    }
+  }
+
+  # CloudWatch metrics, read only (the ALB's numbers). These actions have no resource-level permissions.
+  statement {
+    sid       = "ReadMetrics"
+    actions   = ["cloudwatch:GetMetricData", "cloudwatch:ListMetrics", "cloudwatch:DescribeAlarms"]
+    resources = ["*"]
+  }
+
+  # ALB and target-group health (502/503 investigations). Describe* has no resource-level permissions.
+  statement {
+    sid = "ReadTargetHealth"
+    actions = [
+      "elasticloadbalancing:DescribeTargetHealth",
+      "elasticloadbalancing:DescribeTargetGroups",
+      "elasticloadbalancing:DescribeLoadBalancers",
+    ]
+    resources = ["*"]
+  }
+}
+
+data "aws_partition" "current" {}
+
+resource "aws_iam_role_policy" "aiops_agent" {
+  count = local.aiops_count
+
+  name   = "aiops-agent-read-and-inference"
+  role   = aws_iam_role.aiops_agent[0].id
+  policy = data.aws_iam_policy_document.aiops_agent.json
+}
+
+# Created BEFORE the Deployment: Pod Identity credentials are injected when a pod starts.
+resource "aws_eks_pod_identity_association" "aiops_agent" {
+  count = local.aiops_count
+
+  cluster_name    = module.eks.cluster_name
+  namespace       = "monitoring"
+  service_account = "aiops-agent"
+  role_arn        = aws_iam_role.aiops_agent[0].arn
+}
+
+# ---- Alertmanager -> agent bearer token -----------------------------------------------------
+# The same value goes into alertmanager-secrets (key aiops-webhook-token, k8s-platform.tf) and the
+# agent's Secret (key webhook-token).
+
+resource "random_password" "aiops_webhook" {
+  count = local.aiops_count
+
+  length  = 48
+  special = false
+}
+
+# ---- Grafana: a Viewer service account for dashboards and annotations ------------------------
+# The grafana provider (providers.tf) talks to https://grafana.<domain> from this machine (its IP is
+# in admin_cidrs), after Grafana and its target group binding exist.
+
+resource "grafana_service_account" "aiops_agent" {
+  count = local.aiops_count
+
+  name        = "aiops-agent"
+  role        = "Viewer"
+  is_disabled = false
+
+  depends_on = [helm_release.kps, kubectl_manifest.platform_tgbs, aws_route53_record.route]
+}
+
+resource "grafana_service_account_token" "aiops_agent" {
+  count = local.aiops_count
+
+  name               = "aiops-agent"
+  service_account_id = grafana_service_account.aiops_agent[0].id
+}
+
+# ---- Secret aiops-agent (mounted read-only at /etc/aiops/secrets) ----------------------------
+
+resource "kubernetes_secret_v1" "aiops_agent" {
+  count = local.aiops_count
+
+  metadata {
+    name      = "aiops-agent"
+    namespace = "monitoring"
+    labels = {
+      "app.kubernetes.io/name"    = "aiops-agent"
+      "app.kubernetes.io/part-of" = "monitoring"
+    }
+  }
+
+  data = local.aiops_secret_data
+
+  depends_on = [kubectl_manifest.namespaces]
+}
+
+# ---- Manifests --------------------------------------------------------------------------------
+
+data "kubectl_file_documents" "aiops_rbac" {
+  content = file("${local.k8s_dir}/platform/aiops-agent/rbac.yaml")
+}
+
+resource "kubectl_manifest" "aiops_rbac" {
+  for_each = var.enable_aiops_agent ? data.kubectl_file_documents.aiops_rbac.manifests : {}
+
+  yaml_body         = each.value
+  server_side_apply = true
+  wait              = true
+
+  depends_on = [kubectl_manifest.namespaces]
+}
+
+data "kubectl_file_documents" "aiops_deployment" {
+  content = local.aiops_deployment
+}
+
+resource "kubectl_manifest" "aiops_deployment" {
+  for_each = var.enable_aiops_agent ? data.kubectl_file_documents.aiops_deployment.manifests : {}
+
+  yaml_body         = each.value
+  server_side_apply = true
+  wait              = true
+
+  depends_on = [
+    helm_release.kps,
+    kubectl_manifest.aiops_rbac,
+    kubernetes_secret_v1.aiops_agent,
+    aws_eks_pod_identity_association.aiops_agent,
+    aws_iam_role_policy.aiops_agent,
+  ]
+}
+
+data "kubectl_file_documents" "aiops_networkpolicy" {
+  content = file("${local.k8s_dir}/platform/aiops-agent/networkpolicy.yaml")
+}
+
+resource "kubectl_manifest" "aiops_networkpolicy" {
+  for_each = var.enable_aiops_agent ? data.kubectl_file_documents.aiops_networkpolicy.manifests : {}
+
+  yaml_body         = each.value
+  server_side_apply = true
+  wait              = true
+
+  depends_on = [kubectl_manifest.aiops_deployment]
+}
+
+data "kubectl_file_documents" "aiops_monitoring" {
+  content = file("${local.k8s_dir}/platform/aiops-agent/monitoring.yaml")
+}
+
+resource "kubectl_manifest" "aiops_monitoring" {
+  for_each = var.enable_aiops_agent ? data.kubectl_file_documents.aiops_monitoring.manifests : {}
+
+  yaml_body         = each.value
+  server_side_apply = true
+  wait              = true
+
+  depends_on = [helm_release.kps, kubectl_manifest.aiops_deployment] # CRDs + admission webhook
+}

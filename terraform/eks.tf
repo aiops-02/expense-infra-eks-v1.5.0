@@ -49,6 +49,9 @@ module "eks" {
           ENABLE_PREFIX_DELEGATION = "true"
           WARM_PREFIX_TARGET       = "1"
         }
+        # v1.5.0: the VPC CNI network policy engine, so NetworkPolicy objects are enforced. Only the
+        # AIOps agent has one (k8s/platform/aiops-agent/networkpolicy.yaml); every other pod stays allow-all.
+        enableNetworkPolicy = "true"
       })
     }
     eks-pod-identity-agent = {

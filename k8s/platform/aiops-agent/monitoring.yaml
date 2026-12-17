@@ -1,0 +1,76 @@
+# The AIOps agent observes itself (spec §9): ServiceMonitor (job="aiops-agent") and alerts.
+# Namespace monitoring is excluded from the namespace enforcement (kps values). release: kps or
+# Prometheus ignores the objects. team: platform -> #platform-alerts through the root routes.
+# The agent's correlator ignores alerts whose name starts with AIOps (no self-investigation loop).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: aiops-agent
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+    release: kps
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aiops-agent
+  namespaceSelector:
+    matchNames: [monitoring]
+  endpoints:
+    - port: http
+      path: /metrics/
+      interval: 30s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: aiops-agent
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+    release: kps
+spec:
+  groups:
+    - name: aiops-agent
+      rules:
+        - alert: AIOpsAgentDown
+          expr: absent(up{job="aiops-agent"} == 1)
+          for: 5m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: AIOps agent is down or not scraped
+            description: No healthy aiops-agent target for 5 minutes. Alerts still reach Slack and e-mail as usual; no RCAs are written.
+        - alert: AIOpsWebhookFailing
+          expr: sum(rate(alertmanager_notifications_failed_total{integration="webhook"}[5m])) > 0
+          for: 10m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: Alertmanager cannot deliver to the AIOps agent webhook
+            description: Webhook notifications have been failing for 10 minutes (agent down, wrong token, or network policy).
+        - alert: AIOpsBedrockNotReady
+          expr: max(aiops_bedrock_ready) == 0
+          for: 15m
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: The AIOps agent cannot call Bedrock
+            description: The Bedrock self-test fails (credentials, model access for the model id, or IAM). See the /readyz detail in the agent's logs.
+        - alert: AIOpsInvestigationsFailing
+          expr: increase(aiops_investigations_total{result="failed"}[1h]) >= 2
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: AIOps investigations are failing
+            description: '{{ $value | humanize }} investigations failed in the last hour (Bedrock errors, refusals, or schema failures).'
+        - alert: AIOpsDailyBudgetExhausted
+          expr: max(aiops_daily_budget_exhausted) == 1
+          labels: { severity: info, team: platform, namespace: monitoring }
+          annotations:
+            summary: AIOps agent daily token budget is spent
+            description: New incidents get an OPENED message only, without an investigation, until midnight UTC.
+        - alert: AIOpsSlackOrGitHubErrors
+          expr: increase(aiops_slack_errors_total[30m]) > 0 or increase(aiops_github_errors_total[30m]) > 0
+          labels: { severity: warning, team: platform, namespace: monitoring }
+          annotations:
+            summary: The AIOps agent cannot post to Slack or commit to the incidents repo
+            description: Check the incoming webhook URL and the github_incidents_token (expiry, repo access).

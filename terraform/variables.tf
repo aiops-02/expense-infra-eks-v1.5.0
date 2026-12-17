@@ -13,7 +13,7 @@ variable "environment" {
 variable "repo_url" {
   description = "Clone URL of this repo, printed in the `drills` output (the workstation clones it for drills and scripts/check.sh)."
   type        = string
-  default     = "https://github.com/<org>/expense-infra-eks-v1.4.0.git"
+  default     = "https://github.com/aiops-02/expense-infra-eks-v1.5.0.git"
 }
 
 variable "aws_region" {
@@ -376,4 +376,149 @@ variable "alert_email_platform" {
     condition     = can(regex("^[^@ ]+@[^@ ]+[.][^@ ]+$", var.alert_email_platform))
     error_message = "alert_email_platform must be an e-mail address."
   }
+}
+
+# ---- AIOps agent (v1.5.0, aiops-agent.tf, docs/aiops-agent.md) --------------------------------
+
+variable "enable_aiops_agent" {
+  description = "Deploy the AIOps incident agent and send every alert to it. false = v1.4.0 behaviour (no agent, no extra receiver)."
+  type        = bool
+  default     = true
+}
+
+variable "aiops_agent_image" {
+  description = "The agent's container image (built from agent/, README \"AIOps agent: build the image\")."
+  type        = string
+  default     = "joindevops/expense-aiops-agent:1.0.0"
+}
+
+variable "bedrock_model_id" {
+  description = "Claude model on Claude in Amazon Bedrock (bedrock-mantle endpoint). Bedrock IDs carry the anthropic. prefix. The IAM policy allows exactly this model (and the fallback)."
+  type        = string
+  default     = "anthropic.claude-sonnet-5-5"
+
+  validation {
+    condition     = startswith(var.bedrock_model_id, "anthropic.claude-")
+    error_message = "bedrock_model_id must be a Claude in Amazon Bedrock model ID, e.g. anthropic.claude-sonnet-5-5."
+  }
+}
+
+variable "bedrock_fallback_model_id" {
+  description = "Model the agent retries on when the primary model refuses (client-side refusal fallback). Empty = no fallback. Needs Bedrock model access for that model too, e.g. anthropic.claude-sonnet-5."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.bedrock_fallback_model_id == "" || startswith(var.bedrock_fallback_model_id, "anthropic.claude-")
+    error_message = "bedrock_fallback_model_id must be empty or a Claude in Amazon Bedrock model ID."
+  }
+}
+
+variable "bedrock_base_url" {
+  description = "Override of the bedrock-mantle endpoint. Empty = https://bedrock-mantle.<aws_region>.api.aws/anthropic (the documented endpoint). Set it only if AWS documents a different URL for the global endpoint (README \"Global vs regional\")."
+  type        = string
+  default     = ""
+}
+
+variable "aiops_effort" {
+  description = "Claude effort level for investigations: low | medium | high (README \"Cost\")."
+  type        = string
+  default     = "medium"
+
+  validation {
+    condition     = contains(["low", "medium", "high"], var.aiops_effort)
+    error_message = "aiops_effort must be low, medium or high."
+  }
+}
+
+variable "slack_webhook_aiops" {
+  description = "Slack incoming webhook the agent posts incidents to. May be the same URL as slack_webhook_platform / slack_webhook_expense (the existing alert channel)."
+  type        = string
+  sensitive   = true
+
+  validation {
+    condition     = can(regex("^https://hooks[.]slack[.]com/", var.slack_webhook_aiops))
+    error_message = "slack_webhook_aiops must be a Slack incoming webhook URL (https://hooks.slack.com/...)."
+  }
+}
+
+variable "github_read_token" {
+  description = "Optional fine-grained PAT, Contents: read on the repos in github_read_repos + incidents_repo. The repos are public: empty = anonymous reads (60 requests/hour, no code search)."
+  type        = string
+  sensitive   = true
+  default     = ""
+
+  validation {
+    condition     = var.github_read_token == "" || can(regex("^(github_pat_|ghs_)", var.github_read_token))
+    error_message = "github_read_token must be empty or a fine-grained token (github_pat_...)."
+  }
+}
+
+variable "github_incidents_token" {
+  description = "Fine-grained PAT with Contents: read and write on the incidents repo ONLY. The agent commits incident RCAs with it."
+  type        = string
+  sensitive   = true
+
+  validation {
+    condition     = can(regex("^(github_pat_|ghs_)", var.github_incidents_token))
+    error_message = "github_incidents_token must be a fine-grained token (github_pat_...)."
+  }
+}
+
+variable "github_org" {
+  description = "GitHub owner of the repos the agent reads and of the incidents repo."
+  type        = string
+  default     = "aiops-02"
+}
+
+variable "incidents_repo" {
+  description = "Repo (in github_org) where the agent commits incident RCAs. Create it first with a README (README \"AIOps agent: setup\")."
+  type        = string
+  default     = "expense-incidents"
+}
+
+variable "github_read_repos" {
+  description = "Repos (in github_org) the agent may read: infra, app code, migrations."
+  type        = list(string)
+  default     = ["expense-infra-eks-v1.5.0", "expense-backend-v1", "expense-frontend-v1", "expense-mysql-v1"]
+}
+
+variable "aiops_group_wait_seconds" {
+  description = "How long the agent collects alerts into one incident before it investigates."
+  type        = number
+  default     = 120
+
+  validation {
+    condition     = var.aiops_group_wait_seconds >= 30 && var.aiops_group_wait_seconds <= 600
+    error_message = "aiops_group_wait_seconds must be between 30 and 600."
+  }
+}
+
+variable "aiops_watch_minutes" {
+  description = "After the RCA, how long new alerts are handled as follow-ups of the incident (reset by each follow-up)."
+  type        = number
+  default     = 60
+
+  validation {
+    condition     = var.aiops_watch_minutes >= 10 && var.aiops_watch_minutes <= 240
+    error_message = "aiops_watch_minutes must be between 10 and 240."
+  }
+}
+
+variable "aiops_max_incident_hours" {
+  description = "Hard cap on how long one incident stays open."
+  type        = number
+  default     = 6
+}
+
+variable "aiops_daily_token_budget" {
+  description = "Bedrock tokens per UTC day (input + output + cache). Once spent, new incidents get an OPENED message only."
+  type        = number
+  default     = 5000000
+}
+
+variable "aiops_redact_emails" {
+  description = "Replace e-mail addresses with [email] before anything goes to Bedrock, Slack or GitHub."
+  type        = bool
+  default     = true
 }

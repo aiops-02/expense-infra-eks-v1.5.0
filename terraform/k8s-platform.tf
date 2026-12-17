@@ -96,10 +96,11 @@ resource "kubernetes_secret_v1" "alertmanager" {
     }
   }
 
-  data = {
+  # aiops-webhook-token (v1.5.0): bearer token of the aiops-agent webhook receiver (aiops-agent.tf).
+  data = merge({
     "slack-webhook-url" = var.slack_webhook_platform # #platform-alerts
     "smtp-password"     = var.smtp_password
-  }
+  }, var.enable_aiops_agent ? { "aiops-webhook-token" = random_password.aiops_webhook[0].result } : {})
 
   depends_on = [kubectl_manifest.namespaces]
 }
@@ -133,7 +134,8 @@ resource "helm_release" "kps" {
     domain               = var.domain_name
     alert_email_from     = var.alert_email_from
     alert_email_platform = var.alert_email_platform
-    region               = var.aws_region # CloudWatch datasource
+    region               = var.aws_region         # CloudWatch datasource
+    aiops_enabled        = var.enable_aiops_agent # v1.5.0: aiops-agent receiver + route
   })]
 
   wait    = true

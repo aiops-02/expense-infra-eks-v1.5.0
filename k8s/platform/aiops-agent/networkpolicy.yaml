@@ -1,0 +1,64 @@
+# AIOps agent network policy (spec §5.5). Enforced by the VPC CNI network policy engine
+# (enableNetworkPolicy, terraform/eks.tf). Only the agent's pods are selected: every other pod
+# keeps the default allow-all.
+#
+# Limit: NetworkPolicy cannot filter by DNS name. Bedrock, Slack, GitHub, CloudWatch, ELB and STS
+# are reached on 0.0.0.0/0 port 443; the Kubernetes API (control-plane ENIs) is on 443 too.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aiops-agent
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aiops-agent
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Alertmanager -> webhook; Prometheus -> /metrics (same port)
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alertmanager
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - { protocol: TCP, port: 8080 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # Prometheus, Alertmanager, Grafana (pod port 3000), Loki, Tempo
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - { protocol: TCP, port: 9090 }
+        - { protocol: TCP, port: 9093 }
+        - { protocol: TCP, port: 3000 }
+        - { protocol: TCP, port: 3100 }
+        - { protocol: TCP, port: 3200 }
+    # EKS Pod Identity agent (credentials for Bedrock, CloudWatch, ELB)
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+      ports:
+        - { protocol: TCP, port: 80 }
+    # Kubernetes API, Bedrock, Slack, GitHub, CloudWatch, ELB, STS
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - { protocol: TCP, port: 443 }

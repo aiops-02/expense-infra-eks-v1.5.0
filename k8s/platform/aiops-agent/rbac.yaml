@@ -1,0 +1,141 @@
+# AIOps agent: Kubernetes identity. READ ONLY (spec §5.1): the only verbs anywhere in this file are
+# get, list and watch. No wildcards. No Secrets, no exec/attach/portforward/proxy, no tokens.
+# Proven on the live cluster by scripts/check-aiops-rbac.sh (part of scripts/check.sh --live).
+# Applied by Terraform (terraform/aiops-agent.tf) before the Deployment.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aiops-agent
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+automountServiceAccountToken: true # the agent reads the API with this token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: aiops-agent-read
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+rules:
+  - apiGroups: [""]
+    # serviceaccounts: names and annotations only (no tokens: serviceaccounts/token is not granted)
+    resources: [pods, pods/log, events, nodes, namespaces, services, endpoints, persistentvolumeclaims,
+                persistentvolumes, replicationcontrollers, resourcequotas, limitranges, serviceaccounts]
+    verbs: [get, list, watch]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets, daemonsets, controllerrevisions]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies, ingresses]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, volumeattachments]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods, nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [monitoring.coreos.com]
+    resources: [prometheusrules, servicemonitors, podmonitors, probes, scrapeconfigs, alertmanagerconfigs,
+                prometheuses, alertmanagers]
+    verbs: [get, list, watch]
+  - apiGroups: [elbv2.k8s.aws]
+    resources: [targetgroupbindings]
+    verbs: [get, list, watch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: aiops-agent-read
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aiops-agent-read
+subjects:
+  - kind: ServiceAccount
+    name: aiops-agent
+    namespace: monitoring
+---
+# ConfigMaps: only in expense and monitoring (kube-system is excluded on purpose).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aiops-agent-configmaps
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aiops-agent-configmaps
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aiops-agent-configmaps
+subjects:
+  - kind: ServiceAccount
+    name: aiops-agent
+    namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aiops-agent-configmaps
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aiops-agent-configmaps
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aiops-agent-configmaps
+subjects:
+  - kind: ServiceAccount
+    name: aiops-agent
+    namespace: monitoring

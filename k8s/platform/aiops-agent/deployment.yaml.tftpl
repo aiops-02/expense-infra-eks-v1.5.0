@@ -1,0 +1,142 @@
+# AIOps agent: PVC, Deployment and Service (namespace monitoring). Applied by Terraform
+# (terraform/aiops-agent.tf) through templatefile(); any other dollar-brace must be doubled.
+# Template variables: image, region, model_id, fallback_model_id, bedrock_base_url, effort,
+# group_wait_seconds, watch_minutes, max_incident_hours, daily_token_budget, github_org,
+# incidents_repo, github_read_repos (JSON list), grafana_public_url, redact_emails, config_hash.
+#
+# Identity: ServiceAccount aiops-agent (rbac.yaml, read-only RBAC) + EKS Pod Identity association
+# monitoring/aiops-agent -> IAM role expense-eks-aiops-agent (Bedrock inference on one model,
+# CloudWatch/ELB read). Secrets come from Secret aiops-agent (Terraform, terraform.tfvars).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aiops-agent-data
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+spec:
+  storageClassName: gp3
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aiops-agent
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # ReadWriteOnce PVC with the SQLite state: never two pods
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aiops-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aiops-agent
+        app.kubernetes.io/part-of: monitoring
+      annotations:
+        checksum/config: "${config_hash}" # a new Secret or setting rolls the pod
+    spec:
+      serviceAccountName: aiops-agent
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: agent
+          image: ${image}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - { name: AWS_REGION, value: "${region}" }
+            - { name: AIOPS_AWS_REGION, value: "${region}" }
+            - { name: AIOPS_BEDROCK_MODEL_ID, value: "${model_id}" }
+            - { name: AIOPS_BEDROCK_FALLBACK_MODEL_ID, value: "${fallback_model_id}" }
+            - { name: AIOPS_BEDROCK_BASE_URL, value: "${bedrock_base_url}" }
+            - { name: AIOPS_EFFORT, value: "${effort}" }
+            - { name: AIOPS_GROUP_WAIT_SECONDS, value: "${group_wait_seconds}" }
+            - { name: AIOPS_WATCH_MINUTES, value: "${watch_minutes}" }
+            - { name: AIOPS_MAX_INCIDENT_HOURS, value: "${max_incident_hours}" }
+            - { name: AIOPS_DAILY_TOKEN_BUDGET, value: "${daily_token_budget}" }
+            - { name: AIOPS_GITHUB_ORG, value: "${github_org}" }
+            - { name: AIOPS_INCIDENTS_REPO, value: "${incidents_repo}" }
+            - { name: AIOPS_GITHUB_READ_REPOS, value: '${github_read_repos}' }
+            - { name: AIOPS_GRAFANA_PUBLIC_URL, value: "${grafana_public_url}" }
+            - { name: AIOPS_REDACT_EMAILS, value: "${redact_emails}" }
+            - { name: AIOPS_DATA_DIR, value: /data }
+            - { name: AIOPS_SECRETS_DIR, value: /etc/aiops/secrets }
+            # In-cluster backends (monitoring/versions.md "Service names and ports")
+            - { name: AIOPS_PROMETHEUS_URL, value: "http://kps-prometheus.monitoring.svc:9090" }
+            - { name: AIOPS_ALERTMANAGER_URL, value: "http://kps-alertmanager.monitoring.svc:9093" }
+            - { name: AIOPS_LOKI_URL, value: "http://loki.monitoring.svc:3100" }
+            - { name: AIOPS_TEMPO_URL, value: "http://tempo.monitoring.svc:3200" }
+            - { name: AIOPS_GRAFANA_URL, value: "http://grafana.monitoring.svc" }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+            failureThreshold: 3
+          # /readyz = SQLite open AND the Bedrock credential self-test passed. The Service publishes
+          # not-ready addresses, so Alertmanager still delivers while Bedrock is failing (the alerts are
+          # stored and investigated later); AIOpsBedrockNotReady reports it.
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 15
+            failureThreshold: 2
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+            - { name: secrets, mountPath: /etc/aiops/secrets, readOnly: true }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: aiops-agent-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: secrets
+          secret:
+            secretName: aiops-agent
+            defaultMode: 0400
+---
+# ClusterIP only: no TargetGroupBinding, no ALB route. Alertmanager posts to
+# http://aiops-agent.monitoring.svc:8080/alertmanager with the bearer token.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aiops-agent
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: aiops-agent
+    app.kubernetes.io/part-of: monitoring
+spec:
+  type: ClusterIP
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: aiops-agent
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

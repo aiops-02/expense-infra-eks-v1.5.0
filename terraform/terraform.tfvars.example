@@ -22,3 +22,23 @@ smtp_password          = "app_password"                                         
 alert_email_from     = "from_email"           # the Gmail account of the app password (also the SMTP login)
 alert_email_expense  = "to_email" # critical expense alerts
 alert_email_platform = "to_email"      # critical platform alerts and [INCIDENT]
+
+# ---- AIOps agent (v1.5.0). Real secrets too: never commit terraform.tfvars.
+# The agent posts incidents to this incoming webhook. The existing alert channel's URL is fine.
+slack_webhook_aiops = "https://hooks.slack.com/services/..."
+
+# Fine-grained PAT, Contents: read & write on aiops-02/expense-incidents ONLY (README "AIOps agent: setup").
+github_incidents_token = "github_pat_..."
+
+# Optional: fine-grained PAT, Contents: read on the 4 repos + expense-incidents. The repos are public, so
+# empty = anonymous (60 requests/hour, no code search). Recommended once you investigate often.
+# github_read_token = "github_pat_..."
+
+# The image you built and pushed (README "AIOps agent: build the image").
+# aiops_agent_image = "joindevops/expense-aiops-agent:1.0.0"
+
+# Model: Claude Sonnet 5.5 on Claude in Amazon Bedrock (enable model access in the Bedrock console first).
+# bedrock_model_id          = "anthropic.claude-sonnet-5-5"
+# bedrock_fallback_model_id = "anthropic.claude-sonnet-5"   # only after model access for Sonnet 5 is enabled
+# aiops_effort              = "medium"
+# enable_aiops_agent        = false                         # back to v1.4.0 behaviour

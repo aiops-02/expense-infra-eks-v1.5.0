@@ -4,6 +4,7 @@
 # values.yaml / templates of the pinned chart (monitoring/versions.md).
 #
 # Template variables (from terraform.tfvars): domain, alert_email_from, alert_email_platform, region.
+# aiops_enabled (var.enable_aiops_agent, v1.5.0): the aiops-agent webhook receiver and its route.
 # Any other dollar-brace in this file must be written with a double dollar (Terraform templatefile).
 # No secrets and no ARNs here: Slack webhook and Gmail app password are files from
 # Secret alertmanager-secrets (Terraform, from terraform.tfvars).
@@ -204,6 +205,19 @@ alertmanager:
       group_interval: 1m
       repeat_interval: 4h
       routes:
+%{ if aiops_enabled ~}
+        # v1.5.0: EVERY alert also goes to the AIOps agent (docs/aiops-agent.md). First, with continue: true,
+        # so each alert still takes its usual path below. group_by '...' = one notification per alert: the
+        # agent groups alerts into incidents itself (2-minute window). Team routes inserted by the Operator
+        # in front of these also continue, so team alerts arrive here too.
+        - receiver: aiops-agent
+          matchers: ['alertname !~ "Watchdog|InfoInhibitor"']
+          group_by: ['...']
+          group_wait: 0s
+          group_interval: 1m
+          repeat_interval: 1h
+          continue: true
+%{ endif ~}
         # Watchdog always fires (dead-man's switch); InfoInhibitor only feeds inhibition.
         - matchers: ['alertname =~ "Watchdog|InfoInhibitor"']
           receiver: "null"
@@ -224,6 +238,20 @@ alertmanager:
         - receiver: platform
     receivers:
       - name: "null"
+%{ if aiops_enabled ~}
+      # v1.5.0: the AIOps agent's in-cluster webhook (ClusterIP Service, NetworkPolicy, bearer token from
+      # alertmanager-secrets key aiops-webhook-token). If the agent is down, only this receiver fails
+      # (alertmanager_notifications_failed_total{integration="webhook"}, alert AIOpsWebhookFailing).
+      - name: aiops-agent
+        webhook_configs:
+          - url: http://aiops-agent.monitoring.svc:8080/alertmanager
+            send_resolved: true
+            max_alerts: 0
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/secrets/alertmanager-secrets/aiops-webhook-token
+%{ endif ~}
       - name: platform
         slack_configs:
           - api_url_file: /etc/alertmanager/secrets/alertmanager-secrets/slack-webhook-url

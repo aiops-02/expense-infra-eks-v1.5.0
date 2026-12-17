@@ -140,3 +140,20 @@ output "frontend_api_tg_arn_suffix" {
   description = "CloudWatch dimension TargetGroup of expense-frontend-api: the Request journey's ALB /api source and the ALB -> nginx segment."
   value       = aws_lb_target_group.path_route["frontend-api"].arn_suffix
 }
+
+# ---- AIOps agent (v1.5.0, aiops-agent.tf) ------------------------------------------------------
+
+output "aiops_agent_webhook" {
+  description = "The agent's in-cluster webhook (Alertmanager receiver aiops-agent). Not reachable from outside the cluster."
+  value       = var.enable_aiops_agent ? "http://aiops-agent.monitoring.svc:8080/alertmanager" : null
+}
+
+output "aiops_agent_role_arn" {
+  description = "IAM role of the agent's pods (Pod Identity): Bedrock inference on the listed models, CloudWatch/ELB read."
+  value       = try(aws_iam_role.aiops_agent[0].arn, null)
+}
+
+output "aiops_rbac_check" {
+  description = "Proves the agent is read-only in Kubernetes and IAM (run from the workstation or the laptop)."
+  value       = "scripts/check-aiops-rbac.sh"
+}
