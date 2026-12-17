@@ -61,9 +61,10 @@ class App:
         tools = all_tools()
         ctx = ToolContext(settings=settings, http=self.http, now=utcnow)
         self.investigator = Investigator(settings, self.client, tools, ctx, self.store, utcnow)
-        self.slack = SlackSink(settings.secret("slack-webhook-url"), self.http, redact_emails=settings.redact_emails)
+        self.slack = SlackSink(lambda: settings.secret("slack-webhook-url"), self.http,
+                               redact_emails=settings.redact_emails)
         self.repo = IncidentsRepo(settings.github_api_url, settings.github_org, settings.incidents_repo,
-                                  settings.incidents_branch, settings.secret("github-incidents-token"), self.http,
+                                  settings.incidents_branch, lambda: settings.secret("github-incidents-token"), self.http,
                                   redact_emails=settings.redact_emails)
         self.correlator = Correlator(settings, self.store, self.investigator, self.slack, self.repo, utcnow)
         self.bedrock_ok = False

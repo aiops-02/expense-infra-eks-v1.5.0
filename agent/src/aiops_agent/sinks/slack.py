@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -34,22 +35,28 @@ def build_payload(header: str, sections: list[str], *, redact_emails: bool = Tru
 
 
 class SlackSink:
-    def __init__(self, webhook_url: str, http: httpx.AsyncClient, *, redact_emails: bool = True,
-                 retries: int = 3, backoff: float = 2.0) -> None:
-        self._url = webhook_url
+    def __init__(self, webhook_url: str | Callable[[], str], http: httpx.AsyncClient, *,
+                 redact_emails: bool = True, retries: int = 3, backoff: float = 2.0) -> None:
+        # A callable is read on every post: the mounted Secret file can be rotated without a restart.
+        self._url_src = webhook_url
         self._http = http
         self._redact_emails = redact_emails
         self._retries = retries
         self._backoff = backoff
 
+    @property
+    def _url(self) -> str:
+        return self._url_src() if callable(self._url_src) else self._url_src
+
     async def post(self, header: str, sections: list[str]) -> bool:
-        if not self._url:
+        url = self._url
+        if not url:
             log.warning("slack webhook not configured; message dropped", extra={"header": header[:80]})
             return False
         payload = build_payload(header, sections, redact_emails=self._redact_emails)
         for attempt in range(self._retries + 1):
             try:
-                r = await self._http.post(self._url, json=payload, timeout=15.0)
+                r = await self._http.post(url, json=payload, timeout=15.0)
                 if r.status_code == 200 and r.text.strip() == "ok":
                     return True
                 log.warning("slack post failed", extra={"status": r.status_code, "body": r.text[:100]})

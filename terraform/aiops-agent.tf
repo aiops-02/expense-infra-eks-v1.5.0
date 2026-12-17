@@ -43,10 +43,6 @@ locals {
     github_read_repos  = jsonencode(var.github_read_repos)
     grafana_public_url = "https://${local.fqdns.grafana}"
     redact_emails      = var.aiops_redact_emails ? "true" : "false"
-    # A new secret value or setting rolls the pod (secrets are files, read at start).
-    config_hash = sha256(jsonencode([
-      local.aiops_secret_data, var.aiops_agent_image, var.bedrock_model_id, var.bedrock_fallback_model_id,
-    ]))
   })
 }
 
@@ -149,6 +145,10 @@ resource "grafana_service_account_token" "aiops_agent" {
 }
 
 # ---- Secret aiops-agent (mounted read-only at /etc/aiops/secrets) ----------------------------
+# Not hashed into the Deployment: the Grafana token is unknown until apply and the values are
+# sensitive, and both would make the manifests' for_each keys unknown at plan. The agent re-reads
+# each file when it uses it, and the kubelet refreshes mounted Secret files in place (about a
+# minute), so a rotated token takes effect without a restart.
 
 resource "kubernetes_secret_v1" "aiops_agent" {
   count = local.aiops_count

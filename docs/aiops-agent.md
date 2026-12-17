@@ -234,7 +234,7 @@ The format is rendered by code from structured JSON, so it is the same every tim
 
 ### 5.1 Change settings
 
-Every setting is a Terraform variable. Change it in `terraform.tfvars`, then run `terraform apply`. A new setting or secret rolls the pod (`checksum/config`), and active incidents survive in SQLite.
+Every setting is a Terraform variable. Change it in `terraform.tfvars`, then run `terraform apply`. A changed setting is an env var, so the pod rolls; active incidents survive in SQLite. Secrets are files the agent re-reads on use, so a rotated token takes effect within about a minute, with no restart.
 
 | Want | Variable |
 | --- | --- |
@@ -265,7 +265,7 @@ The model rules the code follows are documented at the top of `agent/src/aiops_a
 
 | Secret | How |
 | --- | --- |
-| GitHub tokens (expire!) | create a new fine-grained token, put it in `terraform.tfvars`, run `terraform apply` (the pod restarts), then delete the old token on GitHub. If a token expires, `AIOpsSlackOrGitHubErrors` fires (commits fail) |
+| GitHub tokens (expire!) | create a new fine-grained token, put it in `terraform.tfvars`, run `terraform apply` (the agent picks it up within about a minute), then delete the old token on GitHub. If a token expires, `AIOpsSlackOrGitHubErrors` fires (commits fail) |
 | Slack webhook | new URL in `slack_webhook_aiops`, then `terraform apply` |
 | Alertmanager → agent bearer token | `terraform apply -replace='random_password.aiops_webhook[0]'`. Both the Alertmanager secret and the agent's Secret get the new value in the same apply |
 | Grafana token | `terraform apply -replace='grafana_service_account_token.aiops_agent[0]'` |

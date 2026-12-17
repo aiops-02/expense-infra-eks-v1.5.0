@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -36,14 +37,18 @@ def check_path(path: str) -> None:
 
 
 class IncidentsRepo:
-    def __init__(self, api: str, org: str, repo: str, branch: str, token: str, http: httpx.AsyncClient,
-                 *, redact_emails: bool = True) -> None:
+    def __init__(self, api: str, org: str, repo: str, branch: str, token: str | Callable[[], str],
+                 http: httpx.AsyncClient, *, redact_emails: bool = True) -> None:
         self.base = f"{api}/repos/{org}/{repo}"
         self.html = f"https://github.com/{org}/{repo}"
         self.branch = branch
-        self._token = token
+        self._token_src = token  # a callable is read on every request (rotation without restart)
         self._http = http
         self._redact_emails = redact_emails
+
+    @property
+    def _token(self) -> str:
+        return self._token_src() if callable(self._token_src) else self._token_src
 
     def _h(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}", "Accept": "application/vnd.github+json",

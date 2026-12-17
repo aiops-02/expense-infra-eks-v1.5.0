@@ -2,7 +2,9 @@
 # (terraform/aiops-agent.tf) through templatefile(); any other dollar-brace must be doubled.
 # Template variables: image, region, model_id, fallback_model_id, bedrock_base_url, effort,
 # group_wait_seconds, watch_minutes, max_incident_hours, daily_token_budget, github_org,
-# incidents_repo, github_read_repos (JSON list), grafana_public_url, redact_emails, config_hash.
+# incidents_repo, github_read_repos (JSON list), grafana_public_url, redact_emails.
+# A changed setting changes the env below and rolls the pod. Secrets are files the agent re-reads
+# on use (no restart needed after a rotation).
 #
 # Identity: ServiceAccount aiops-agent (rbac.yaml, read-only RBAC) + EKS Pod Identity association
 # monitoring/aiops-agent -> IAM role expense-eks-aiops-agent (Bedrock inference on one model,
@@ -42,8 +44,6 @@ spec:
       labels:
         app.kubernetes.io/name: aiops-agent
         app.kubernetes.io/part-of: monitoring
-      annotations:
-        checksum/config: "${config_hash}" # a new Secret or setting rolls the pod
     spec:
       serviceAccountName: aiops-agent
       automountServiceAccountToken: true
