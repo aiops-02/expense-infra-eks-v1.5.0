@@ -13,3 +13,11 @@ crash.*.log
 # promtool input extracted from the PrometheusRule objects (monitoring/tests/*-test.yml)
 monitoring/tests/rendered/
 terraform.tfvars
+
+# Python (agent/)
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/

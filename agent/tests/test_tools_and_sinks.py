@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import base64
+import json
+
+import httpx
+import pytest
+import respx
+
+from aiops_agent.rca import RCA_SCHEMA, explore_link
+from aiops_agent.sinks.incidents_repo import IncidentsRepo, PathNotAllowed, check_path
+from aiops_agent.sinks.slack import SlackSink, build_payload
+from aiops_agent.tools import ToolContext, ToolError, all_tools, github_read, grafana, kubernetes, loki, prometheus
+
+
+@pytest.fixture
+def ctx(settings, clock):
+    return ToolContext(settings=settings, http=httpx.AsyncClient(), now=clock)
+
+
+def test_tool_definitions_are_strict():
+    tools = all_tools()
+    names = [t.name for t in tools]
+    assert names == sorted(names)
+    for t in tools:
+        d = t.definition()
+        assert d["strict"] is True
+        sch = d["input_schema"]
+        assert sch["additionalProperties"] is False and sorted(sch["required"]) == sorted(sch["properties"])
+    # no tool can write: nothing named like a mutation
+    assert not [n for n in names if any(w in n for w in ("create", "delete", "patch", "update", "silence", "exec"))]
+
+
+@respx.mock
+async def test_prometheus_window_guard(ctx):
+    with pytest.raises(ToolError, match="6 h"):
+        await prometheus.prom_query_range(ctx, "up", "now-7h", None, None)
+    with pytest.raises(ToolError, match="1000 points"):
+        await prometheus.prom_query_range(ctx, "up", "now-6h", None, "15s")
+    route = respx.get("http://kps-prometheus.monitoring.svc:9090/api/v1/query_range").mock(
+        return_value=httpx.Response(200, json={"status": "success", "data": {"result": []}}))
+    await prometheus.prom_query_range(ctx, "up", "now-1h", None, "1m")
+    assert route.calls[0].request.method == "GET"
+
+
+@respx.mock
+async def test_loki_limit_capped(ctx):
+    route = respx.get("http://loki.monitoring.svc:3100/loki/api/v1/query_range").mock(
+        return_value=httpx.Response(200, json={"data": {"resultType": "streams", "result": [
+            {"stream": {"app": "backend"}, "values": [["1", "line"]]}]}}))
+    out = await loki.loki_query_range(ctx, '{app="backend"}', None, None, 5000)
+    assert route.calls[0].request.url.params["limit"] == "500"
+    assert out["streams"][0]["lines"] == ["line"]
+
+
+async def test_grafana_endpoint_allowlist(ctx):
+    with pytest.raises(ToolError, match="not allowlisted"):
+        await grafana.grafana_get(ctx, "/api/admin/users")
+    with pytest.raises(ToolError, match="not allowlisted"):
+        await grafana.grafana_get(ctx, "/api/dashboards/uid/../../admin")
+
+
+async def test_github_repo_allowlist(ctx):
+    with pytest.raises(ToolError, match="not allowed"):
+        await github_read.github_get_file(ctx, "some-other-repo", "README.md", None)
+
+
+def test_kubernetes_kind_allowlist():
+    with pytest.raises(ToolError, match="not allowed"):
+        kubernetes._path("secret", "expense")
+    assert kubernetes._path("pods", "expense") == "/api/v1/namespaces/expense/pods"
+    assert kubernetes._path("ingresses", "expense") == "/apis/networking.k8s.io/v1/namespaces/expense/ingresses"
+    assert kubernetes._path("node", None, "ip-10") == "/api/v1/nodes/ip-10"
+
+
+def test_incidents_path_prefix():
+    check_path("incidents/2026/12/INC-20261217-001-x.md")
+    check_path("index.json")
+    for bad in ("README.md", ".github/workflows/x.yml", "incidents/../README.md", "/index.md", "incidents/a.sh"):
+        with pytest.raises(PathNotAllowed):
+            check_path(bad)
+
+
+@respx.mock
+async def test_incidents_commit_is_one_tree_commit():
+    api = "https://api.github.com/repos/aiops-02/expense-incidents"
+    respx.get(f"{api}/git/ref/heads/main").mock(return_value=httpx.Response(200, json={"object": {"sha": "h1"}}))
+    respx.get(f"{api}/git/commits/h1").mock(return_value=httpx.Response(200, json={"tree": {"sha": "t1"}}))
+    blobs = respx.post(f"{api}/git/blobs").mock(return_value=httpx.Response(201, json={"sha": "b"}))
+    tree = respx.post(f"{api}/git/trees").mock(return_value=httpx.Response(201, json={"sha": "t2"}))
+    commit = respx.post(f"{api}/git/commits").mock(return_value=httpx.Response(201, json={"sha": "c2"}))
+    ref = respx.patch(f"{api}/git/refs/heads/main").mock(return_value=httpx.Response(200, json={}))
+    async with httpx.AsyncClient() as http:
+        repo = IncidentsRepo("https://api.github.com", "aiops-02", "expense-incidents", "main", "tok", http)
+        ok = await repo.commit({"incidents/2026/12/a.md": "hook https://hooks.slack.com/services/T/B/X",
+                                "index.json": "[]", "index.md": "#"}, "INC-1: rca")
+    assert ok and blobs.call_count == 3 and tree.call_count == 1 and commit.call_count == 1
+    assert json.loads(ref.calls[0].request.content) == {"sha": "c2", "force": False}
+    assert b"hooks.slack.com" not in blobs.calls[0].request.content
+
+
+@respx.mock
+async def test_slack_retry_and_payload():
+    route = respx.post("https://hooks.slack.com/services/T/B/X").mock(
+        side_effect=[httpx.Response(500, text="err"), httpx.Response(200, text="ok")])
+    async with httpx.AsyncClient() as http:
+        sink = SlackSink("https://hooks.slack.com/services/T/B/X", http, backoff=0)
+        assert await sink.post("🔴 [INC-1] OPENED — investigating", ["a@b.com logged in", "x" * 5000])
+    body = json.loads(route.calls[1].request.content)
+    assert body["text"].startswith("🔴 [INC-1] OPENED")
+    assert all(len(b["text"]["text"]) <= 3000 for b in body["blocks"])
+    assert "a@b.com" not in json.dumps(body)
+
+
+def test_payload_block_limit():
+    p = build_payload("h", [f"s{i}" for i in range(100)])
+    assert len(p["blocks"]) == 40
+
+
+def test_explore_link_and_schema():
+    assert explore_link("https://g", "prometheus", "up").startswith("https://g/explore?")
+    assert explore_link("https://g", "none", "x") == ""
+    assert RCA_SCHEMA["additionalProperties"] is False
+
+
+@respx.mock
+async def test_incidents_search(ctx):
+    idx = [{"id": "INC-20261210-001", "title": "MySQL down", "alerts": ["MySQLDown"], "opened": "2026-12-10",
+            "path": "incidents/2026/12/INC-20261210-001-mysql-down.md"}]
+    respx.get("https://api.github.com/repos/aiops-02/expense-incidents/contents/index.json").mock(
+        return_value=httpx.Response(200, json={"content": base64.b64encode(json.dumps(idx).encode()).decode()}))
+    from aiops_agent.tools import incidents
+    out = await incidents.incidents_search(ctx, "MySQLDown backend")
+    assert out[0]["id"] == "INC-20261210-001"
