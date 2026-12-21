@@ -389,33 +389,46 @@ variable "enable_aiops_agent" {
 variable "aiops_agent_image" {
   description = "The agent's container image (built from agent/, README \"AIOps agent: build the image\")."
   type        = string
-  default     = "joindevops/expense-aiops-agent:1.0.0"
+  default     = "joindevops/expense-aiops-agent:1.0.1"
+}
+
+variable "bedrock_api" {
+  description = "How the agent calls Claude on Bedrock. runtime (default): bedrock-runtime InvokeModel through a cross-region inference profile (model ID global.anthropic.… or us.anthropic.…). mantle: the bedrock-mantle Messages endpoint, in-region (model ID anthropic.…). In us-east-1, Claude Sonnet 5.5 has no in-region routing, so it needs runtime."
+  type        = string
+  default     = "runtime"
+
+  validation {
+    condition     = contains(["runtime", "mantle"], var.bedrock_api)
+    error_message = "bedrock_api must be runtime or mantle."
+  }
 }
 
 variable "bedrock_model_id" {
-  description = "Claude model on Claude in Amazon Bedrock (bedrock-mantle endpoint). Bedrock IDs carry the anthropic. prefix. The IAM policy allows exactly this model (and the fallback)."
+  description = "Claude model the agent uses. bedrock_api = runtime: an inference profile ID, e.g. global.anthropic.claude-sonnet-5-5 (Global) or us.anthropic.claude-sonnet-5-5 (Geo US). bedrock_api = mantle: e.g. anthropic.claude-sonnet-5-5. The IAM policy allows exactly this model (and the fallback)."
   type        = string
-  default     = "anthropic.claude-sonnet-5-5"
+  default     = "global.anthropic.claude-sonnet-5-5"
 
   validation {
-    condition     = startswith(var.bedrock_model_id, "anthropic.claude-")
-    error_message = "bedrock_model_id must be a Claude in Amazon Bedrock model ID, e.g. anthropic.claude-sonnet-5-5."
+    condition = (var.bedrock_api == "mantle"
+      ? startswith(var.bedrock_model_id, "anthropic.claude-")
+    : can(regex("^(global|us|eu|apac|jp|au)\\.anthropic\\.claude-", var.bedrock_model_id)))
+    error_message = "bedrock_model_id: with bedrock_api = runtime use an inference profile ID such as global.anthropic.claude-sonnet-5-5; with mantle use an ID such as anthropic.claude-sonnet-5-5."
   }
 }
 
 variable "bedrock_fallback_model_id" {
-  description = "Model the agent retries on when the primary model refuses (client-side refusal fallback). Empty = no fallback. Needs Bedrock model access for that model too, e.g. anthropic.claude-sonnet-5."
+  description = "Model the agent retries on when the primary model refuses (client-side refusal fallback). Empty = no fallback. Same ID form as bedrock_model_id, e.g. global.anthropic.claude-sonnet-5 (runtime) or anthropic.claude-sonnet-5 (mantle)."
   type        = string
   default     = ""
 
   validation {
-    condition     = var.bedrock_fallback_model_id == "" || startswith(var.bedrock_fallback_model_id, "anthropic.claude-")
+    condition     = var.bedrock_fallback_model_id == "" || can(regex("^((global|us|eu|apac|jp|au)\\.)?anthropic\\.claude-", var.bedrock_fallback_model_id))
     error_message = "bedrock_fallback_model_id must be empty or a Claude in Amazon Bedrock model ID."
   }
 }
 
 variable "bedrock_base_url" {
-  description = "Override of the bedrock-mantle endpoint. Empty = https://bedrock-mantle.<aws_region>.api.aws/anthropic (the documented endpoint). Set it only if AWS documents a different URL for the global endpoint (README \"Global vs regional\")."
+  description = "Override of the Bedrock endpoint URL. Empty (recommended) = the SDK default for bedrock_api: https://bedrock-runtime.<aws_region>.amazonaws.com or https://bedrock-mantle.<aws_region>.api.aws/anthropic."
   type        = string
   default     = ""
 }

@@ -9,7 +9,8 @@ set -uo pipefail
 SA=system:serviceaccount:monitoring:aiops-agent
 REGION="${AWS_REGION:-us-east-1}"
 ROLE="${AIOPS_ROLE_NAME:-expense-eks-aiops-agent}"
-MODEL="${AIOPS_MODEL:-anthropic.claude-sonnet-5-5}"
+API="${AIOPS_BEDROCK_API:-runtime}"      # bedrock_api in terraform.tfvars
+MODEL="${AIOPS_MODEL:-global.anthropic.claude-sonnet-5-5}"
 FALLBACK="${AIOPS_FALLBACK_MODEL:-}" # set it if bedrock_fallback_model_id is set
 FAILED=()
 pass() { echo "PASS  $1"; }
@@ -77,10 +78,28 @@ if [ "${1:-}" != --k8s-only ]; then
       --resource-arns "$res" "${ctx[@]}" --query 'EvaluationResults[0].EvalDecision' --output text 2>&1 | tr -d '\r')"
     if [ "$got" = "$want" ]; then pass "iam $action ${model:+($model) }= $got"; else fail "iam $action ${model:+($model) }= $got (want $want)"; fi
   }
-  sim allowed bedrock-mantle:CreateInference "$PROJECT" "$MODEL"
-  [ -n "$FALLBACK" ] && sim allowed bedrock-mantle:CreateInference "$PROJECT" "$FALLBACK"
-  sim implicitDeny bedrock-mantle:CreateInference "$PROJECT" anthropic.claude-opus-5-5
+  if [ "$API" = mantle ]; then
+    sim allowed bedrock-mantle:CreateInference "$PROJECT" "$MODEL"
+    [ -n "$FALLBACK" ] && sim allowed bedrock-mantle:CreateInference "$PROJECT" "$FALLBACK"
+    sim implicitDeny bedrock-mantle:CreateInference "$PROJECT" anthropic.claude-opus-5-5
+  else
+    # simp <allowed|implicitDeny> <action> <resource> [inference profile ARN]
+    simp() {
+      local want="$1" action="$2" res="$3" prof="${4:-}" ctx=() got
+      [ -n "$prof" ] && ctx=(--context-entries "ContextKeyName=bedrock:InferenceProfileArn,ContextKeyValues=$prof,ContextKeyType=string")
+      got="$(aws iam simulate-principal-policy --policy-source-arn "$ROLE_ARN" --action-names "$action" \
+        --resource-arns "$res" "${ctx[@]}" --query 'EvaluationResults[0].EvalDecision' --output text 2>&1 | tr -d '\r')"
+      if [ "$got" = "$want" ]; then pass "iam $action ${res##*/}${prof:+ via profile} = $got"; else fail "iam $action ${res##*/}${prof:+ via profile} = $got (want $want)"; fi
+    }
+    PROF="arn:aws:bedrock:$REGION:$ACCOUNT:inference-profile/$MODEL"
+    BASE="${MODEL#*.}"   # global.anthropic.x -> anthropic.x
+    simp allowed bedrock:InvokeModelWithResponseStream "$PROF"
+    simp allowed bedrock:InvokeModel "arn:aws:bedrock:::foundation-model/$BASE" "$PROF"
+    simp implicitDeny bedrock:InvokeModel "arn:aws:bedrock:$REGION::foundation-model/$BASE"   # not directly
+    simp implicitDeny bedrock:InvokeModel "arn:aws:bedrock:$REGION:$ACCOUNT:inference-profile/global.anthropic.claude-opus-5-5"
+  fi
   sim implicitDeny bedrock-mantle:CallWithBearerToken "$PROJECT"
+  sim implicitDeny bedrock:CallWithBearerToken "*"
   sim implicitDeny s3:GetObject "arn:aws:s3:::any-bucket/any-key"
   sim implicitDeny ec2:TerminateInstances "*"
   sim implicitDeny cloudwatch:PutMetricData "*"

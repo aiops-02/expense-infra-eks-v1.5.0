@@ -44,12 +44,16 @@ def load_prompt(name: str) -> str:
 
 
 def make_client(settings: Settings) -> Any:
-    """AsyncAnthropicBedrockMantle: SigV4 from the AWS credential chain (EKS Pod Identity).
-    Never pass keys; AWS_BEARER_TOKEN_BEDROCK must not be set (it would take priority)."""
+    """SigV4 from the AWS credential chain (EKS Pod Identity). Never pass keys; AWS_BEARER_TOKEN_BEDROCK must
+    not be set (it would take priority).
+    bedrock_api=runtime: AsyncAnthropicBedrock (bedrock-runtime InvokeModel[WithResponseStream]); the model ID
+    is a cross-region inference profile such as global.anthropic.claude-sonnet-5-5.
+    bedrock_api=mantle: AsyncAnthropicBedrockMantle (bedrock-mantle Messages endpoint, anthropic.* IDs)."""
     middleware = []
     if settings.bedrock_fallback_model_id:
         middleware.append(anthropic.BetaRefusalFallbackMiddleware([{"model": settings.bedrock_fallback_model_id}]))
-    return anthropic.AsyncAnthropicBedrockMantle(
+    cls = anthropic.AsyncAnthropicBedrockMantle if settings.bedrock_api == "mantle" else anthropic.AsyncAnthropicBedrock
+    return cls(
         aws_region=settings.aws_region,
         base_url=settings.bedrock_base_url or None,
         max_retries=4,

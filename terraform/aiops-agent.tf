@@ -19,6 +19,15 @@ locals {
   # Bedrock models the agent may call: the primary and, if set, the refusal fallback.
   aiops_models = compact([var.bedrock_model_id, var.bedrock_fallback_model_id])
 
+  # bedrock_api = runtime: the model IDs are cross-region inference profiles (global.anthropic.…). IAM needs
+  # the profile itself and the foundation model behind it, the latter only when called through the profile.
+  aiops_mantle       = var.bedrock_api == "mantle"
+  aiops_profile_arns = [for m in local.aiops_models : "arn:${data.aws_partition.current.partition}:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:inference-profile/${m}"]
+  aiops_fm_arns = flatten([for m in local.aiops_models : [
+    "arn:${data.aws_partition.current.partition}:bedrock:*::foundation-model/${regex("anthropic\\..*$", m)}", # geo profiles: any region they route to
+    "arn:${data.aws_partition.current.partition}:bedrock:::foundation-model/${regex("anthropic\\..*$", m)}",  # global profiles
+  ]])
+
   aiops_secret_data = {
     "webhook-token"          = try(random_password.aiops_webhook[0].result, "")
     "slack-webhook-url"      = var.slack_webhook_aiops
@@ -30,6 +39,7 @@ locals {
   aiops_deployment = templatefile("${local.k8s_dir}/platform/aiops-agent/deployment.yaml.tftpl", {
     image              = var.aiops_agent_image
     region             = var.aws_region
+    bedrock_api        = var.bedrock_api
     model_id           = var.bedrock_model_id
     fallback_model_id  = var.bedrock_fallback_model_id
     bedrock_base_url   = var.bedrock_base_url
@@ -56,20 +66,50 @@ resource "aws_iam_role" "aiops_agent" {
 }
 
 data "aws_iam_policy_document" "aiops_agent" {
-  # Bedrock (Claude in Amazon Bedrock, endpoint bedrock-mantle): create inference requests, nothing else.
+  # Bedrock, bedrock_api = runtime (default): invoke the listed inference profiles, nothing else. The
+  # foundation model behind a profile must be allowed too, but only when the call comes through that
+  # profile (condition bedrock:InferenceProfileArn), so the model cannot be called directly.
+  dynamic "statement" {
+    for_each = local.aiops_mantle ? [] : [1]
+    content {
+      sid       = "InvokeListedInferenceProfilesOnly"
+      actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+      resources = local.aiops_profile_arns
+    }
+  }
+
+  dynamic "statement" {
+    for_each = local.aiops_mantle ? [] : [1]
+    content {
+      sid       = "FoundationModelOnlyThroughThoseProfiles"
+      actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+      resources = local.aiops_fm_arns
+
+      condition {
+        test     = "StringEquals"
+        variable = "bedrock:InferenceProfileArn"
+        values   = local.aiops_profile_arns
+      }
+    }
+  }
+
+  # Bedrock, bedrock_api = mantle (endpoint bedrock-mantle): create inference requests, nothing else.
   # The AWS Service Authorization Reference ("Amazon Bedrock Powered by AWS Mantle", prefix bedrock-mantle)
   # defines CreateInference on resource type `project` (arn:aws:bedrock-mantle:<region>:<account>:project/<id>)
   # with the condition key bedrock-mantle:Model. So: any project of this account in this region, and
   # only the listed model IDs (monitoring/versions.md "AIOps agent").
-  statement {
-    sid       = "InferenceOnListedModelsOnly"
-    actions   = ["bedrock-mantle:CreateInference"]
-    resources = ["arn:${data.aws_partition.current.partition}:bedrock-mantle:${var.aws_region}:${data.aws_caller_identity.current.account_id}:project/*"]
+  dynamic "statement" {
+    for_each = local.aiops_mantle ? [1] : []
+    content {
+      sid       = "InferenceOnListedModelsOnly"
+      actions   = ["bedrock-mantle:CreateInference"]
+      resources = ["arn:${data.aws_partition.current.partition}:bedrock-mantle:${var.aws_region}:${data.aws_caller_identity.current.account_id}:project/*"]
 
-    condition {
-      test     = "StringEquals"
-      variable = "bedrock-mantle:Model"
-      values   = local.aiops_models
+      condition {
+        test     = "StringEquals"
+        variable = "bedrock-mantle:Model"
+        values   = local.aiops_models
+      }
     }
   }
 

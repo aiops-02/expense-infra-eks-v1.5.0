@@ -8,7 +8,7 @@ The AIOps agent runs in namespace `monitoring`. Alertmanager sends it every aler
 4. It posts an RCA summary to Slack and writes the full Markdown RCA to its disk. **You** copy the RCA files out with `scripts/get-incidents.sh` and commit them to the **incidents repo** yourself (manual for now; §2.3). The agent can also commit them itself (§5.8).
 5. It watches the incident for **1 hour**. A new alert in that hour gets a follow-up investigation in the context of the incident.
 
-The model is **Claude Sonnet 5.5 on Claude in Amazon Bedrock** (`anthropic.claude-sonnet-5-5`, endpoint `bedrock-mantle`).
+The model is **Claude Sonnet 5.5 on Amazon Bedrock**, called through the Global cross-region inference profile `global.anthropic.claude-sonnet-5-5` (endpoint `bedrock-runtime`, `bedrock_api = "runtime"`). See §6 for why not `bedrock-mantle`.
 
 The agent never changes anything. Every remediation in an RCA is a suggestion with a command, its risk, and how to verify it.
 
@@ -26,7 +26,7 @@ The agent never changes anything. Every remediation in an RCA is a suggestion wi
 | Kubernetes API | **read**: get/list/watch on pods, pods/log, events, nodes, workloads, services, endpointslices, PVCs, HPAs, PDBs, network policies, metrics, Prometheus Operator objects, TargetGroupBindings, leases. ConfigMaps only in `expense` and `monitoring` | ClusterRole `aiops-agent-read` and Roles `aiops-agent-configmaps` ([`rbac.yaml`](../k8s/platform/aiops-agent/rbac.yaml)). **No** Secrets, exec, attach, port-forward, proxy, tokens, impersonate, or any write verb |
 | Prometheus, Alertmanager, Loki, Tempo | **read**: HTTP GET query endpoints | the tool code only issues GETs (`agent/src/aiops_agent/tools/`); NetworkPolicy egress |
 | Grafana | **read**: service account `aiops-agent`, role **Viewer**; only `/api/search`, `/api/dashboards/uid/…`, `/api/datasources`, `/api/annotations` | Grafana RBAC plus an endpoint allowlist in `tools/grafana.py` |
-| AWS | **read**: CloudWatch `GetMetricData`/`ListMetrics`/`DescribeAlarms`; ELB `Describe*` (target health). **Write:** `bedrock-mantle:CreateInference` only, only for `bedrock_model_id` (and `bedrock_fallback_model_id` if set) | IAM role `expense-eks-aiops-agent` via EKS Pod Identity, no access keys ([`aiops-agent.tf`](../terraform/aiops-agent.tf)) |
+| AWS | **read**: CloudWatch `GetMetricData`/`ListMetrics`/`DescribeAlarms`; ELB `Describe*` (target health). **Write:** `bedrock:InvokeModel` / `InvokeModelWithResponseStream` only: on the inference profile `bedrock_model_id` (and `bedrock_fallback_model_id` if set), and on the foundation model behind it only when called through that profile | IAM role `expense-eks-aiops-agent` via EKS Pod Identity, no access keys ([`aiops-agent.tf`](../terraform/aiops-agent.tf)) |
 | GitHub app/infra repos | **read**: files, commits, code search in `github_read_repos` | repo allowlist in code; optional read-only token |
 | GitHub `expense-incidents` | **read** (past incidents, anonymous: the repo is public). **No write** while `github_incidents_token` is empty (the default: you commit by hand). With the token: commits to `incidents/**.md`, `index.md`, `index.json` on `main` | fine-grained token with Contents read/write on that repo only; path prefix enforced in `sinks/incidents_repo.py` |
 | Slack | **write**: POST to one incoming webhook (`slack_webhook_aiops`) | the webhook URL can only post to its channel |
@@ -101,8 +101,8 @@ You need neither token to start. If you add the write token later, keep the two 
 ```bash
 cd C:/devops/aiops-02/expense-infra-eks-v1.5.0
 docker login                                   # the joindevops (or your) Docker Hub account
-docker build -t joindevops/expense-aiops-agent:1.0.0 agent/
-docker push joindevops/expense-aiops-agent:1.0.0
+docker build -t joindevops/expense-aiops-agent:1.0.1 agent/
+docker push joindevops/expense-aiops-agent:1.0.1
 ```
 
 The image must be **public** on Docker Hub, because the nodes have no pull secret. If you use your own account, set `aiops_agent_image` in `terraform.tfvars`. GitHub Actions (`.github/workflows/agent.yml`) runs the tests and a build check on every push, but never pushes an image.
@@ -113,7 +113,7 @@ The image must be **public** on Docker Hub, because the nodes have no pull secre
 slack_webhook_aiops = "https://hooks.slack.com/services/..."   # the existing alert channel (the only required new value)
 # github_read_token  = "github_pat_..."                         # optional, read-only
 # github_incidents_token = ""                                   # empty = you commit RCAs by hand (default)
-# aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.0"
+# aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.1"
 ```
 
 All AIOps variables, with defaults, are in [`terraform/variables.tf`](../terraform/variables.tf) (section "AIOps agent") and commented in `terraform.tfvars.example`.
@@ -262,15 +262,16 @@ Every setting is a Terraform variable. Change it in `terraform.tfvars`, then run
 ### 5.2 Change the model
 
 ```hcl
-bedrock_model_id          = "anthropic.claude-sonnet-5-5"   # any Claude in Amazon Bedrock ID (anthropic. prefix)
-bedrock_fallback_model_id = "anthropic.claude-sonnet-5"     # optional refusal fallback; "" = none
+bedrock_api               = "runtime"                              # runtime (default) | mantle
+bedrock_model_id          = "global.anthropic.claude-sonnet-5-5"   # Global profile; us.anthropic.… = Geo (US)
+bedrock_fallback_model_id = "global.anthropic.claude-sonnet-5"     # optional refusal fallback; "" = none
 ```
 
-The IAM policy follows these variables: it allows exactly these model IDs, through the `bedrock-mantle:Model` condition. Before switching, enable model access for the new model (§2.1). If you move to an older model family, check the API rules first. The agent relies on these Sonnet 5.5 behaviours:
+With `mantle`, use plain IDs (`anthropic.claude-sonnet-5-5`); the model must offer **In-Region** routing in your region (the console's model page, "Inference routing"). The IAM policy follows these variables: it allows exactly these model IDs (runtime: the profile ARNs, plus the foundation models only through them; mantle: the `bedrock-mantle:Model` condition). Test a model from your laptop first: `aws bedrock-runtime converse --region us-east-1 --model-id global.anthropic.claude-sonnet-5-5 --messages '[{"role":"user","content":[{"text":"ok?"}]}]'`. Before switching, enable model access for the new model (§2.1). If you move to an older model family, check the API rules first. The agent relies on these Sonnet 5.5 behaviours:
 - adaptive thinking, with no `budget_tokens`;
 - `effort`;
 - structured outputs;
-- the `bedrock-mantle` endpoint.
+- the Anthropic Messages request shape (the SDK's Bedrock clients send it on both routes).
 
 The model rules the code follows are documented at the top of `agent/src/aiops_agent/investigator.py`.
 
@@ -354,8 +355,9 @@ From then on, each change is one commit (`INC-…: opened|rca|follow-up N|closed
 
 ## 6. Known limits and decisions
 
-- **Global vs regional endpoint.** You chose the global endpoint, but Claude in Amazon Bedrock's documentation does not (as of 2026-12-17) say how a `bedrock-mantle` client selects it. The agent therefore uses the documented endpoint `https://bedrock-mantle.us-east-1.api.aws/anthropic`. When AWS documents the global URL, set it in `bedrock_base_url`; nothing else changes.
-- **IAM condition key.** The policy allows `bedrock-mantle:CreateInference` on `arn:aws:bedrock-mantle:us-east-1:<account>:project/*` with `bedrock-mantle:Model` = the model IDs. This follows the AWS Service Authorization Reference ("Amazon Bedrock Powered by AWS Mantle"). The exact value Bedrock puts in `bedrock-mantle:Model` is not documented with an example. If the self-test says `access denied` although model access is granted, check CloudTrail for the denied request's model value, and adjust `aiops_models` in `aiops-agent.tf` (for example to an ARN form). `scripts/check-aiops-rbac.sh` simulates the policy with the plain model ID.
+- **Why `bedrock-runtime`, not `bedrock-mantle` (found on 2026-12-21).** In us-east-1, Claude Sonnet 5.5 offers only **Geo** and **Global** inference routing; **In-Region** is not available. `bedrock-mantle` answers `404 The model 'anthropic.claude-sonnet-5-5' does not exist` for this account (with any `us.`/`global.` prefix too), while Opus 5.5 and Sonnet 5 work there. On `bedrock-runtime` the inference profiles `global.anthropic.claude-sonnet-5-5` and `us.anthropic.claude-sonnet-5-5` work, and the agent's full request shape (adaptive thinking, effort, strict tools, structured output, streaming) was tested there. If Sonnet 5.5 gets In-Region routing later, `bedrock_api = "mantle"` with `anthropic.claude-sonnet-5-5` switches back.
+- **IAM, runtime.** Allowed: `bedrock:InvokeModel`/`InvokeModelWithResponseStream` on `arn:aws:bedrock:<region>:<account>:inference-profile/<bedrock_model_id>`, and on `arn:aws:bedrock:*::foundation-model/<model>` plus `arn:aws:bedrock:::foundation-model/<model>` (the form global profiles use) with the condition `bedrock:InferenceProfileArn` = that profile. If the self-test says `access denied`, look up the denied resource in CloudTrail.
+- **IAM, mantle (condition key).** The policy allows `bedrock-mantle:CreateInference` on `arn:aws:bedrock-mantle:us-east-1:<account>:project/*` with `bedrock-mantle:Model` = the model IDs. This follows the AWS Service Authorization Reference ("Amazon Bedrock Powered by AWS Mantle"). The exact value Bedrock puts in `bedrock-mantle:Model` is not documented with an example. If the self-test says `access denied` although model access is granted, check CloudTrail for the denied request's model value, and adjust `aiops_models` in `aiops-agent.tf` (for example to an ARN form). `scripts/check-aiops-rbac.sh` simulates the policy with the plain model ID.
 - **NetworkPolicy cannot filter by DNS name.** The agent may reach any address on port 443 (Bedrock, Slack, GitHub, AWS APIs). The Kubernetes RBAC, the IAM policy and the code's allowlists are what limit it.
 - **Inhibited alerts are not delivered.** The agent does not receive inhibited alerts, but it can list them (`am_alerts`).
 - **Slack incoming webhook:** no threads and no edits. An upgrade path to a bot token is described in the spec (§7.3).

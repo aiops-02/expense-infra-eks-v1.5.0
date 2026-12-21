@@ -22,9 +22,12 @@ class Settings(BaseSettings):
 
     # ---- Bedrock (spec §6.1)
     aws_region: str = "us-east-1"
-    bedrock_model_id: str = "anthropic.claude-sonnet-5-5"
+    # runtime = bedrock-runtime InvokeModel through a cross-region inference profile (global./us. model IDs);
+    # mantle = the bedrock-mantle Messages endpoint (plain anthropic. model IDs, in-region).
+    bedrock_api: str = "runtime"
+    bedrock_model_id: str = "global.anthropic.claude-sonnet-5-5"
     bedrock_fallback_model_id: str = ""  # empty = no refusal fallback
-    bedrock_base_url: str = ""  # empty = https://bedrock-mantle.<region>.api.aws/anthropic
+    bedrock_base_url: str = ""  # empty = the SDK's default endpoint for bedrock_api
     effort: str = "medium"
     max_tokens: int = 32000
 

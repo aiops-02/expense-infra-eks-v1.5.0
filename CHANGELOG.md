@@ -1,10 +1,18 @@
 # Changelog
 
+## Agent 1.0.1 (2026-12-21)
+
+- **Bedrock route.** In us-east-1, Claude Sonnet 5.5 has no In-Region routing, and `bedrock-mantle` returned 404 for it. The agent now calls `bedrock-runtime` with the Global inference profile `global.anthropic.claude-sonnet-5-5` (new variable `bedrock_api`, default `runtime`; `mantle` keeps the old route).
+  - IAM: `bedrock:InvokeModel` / `InvokeModelWithResponseStream` on that profile only, and on the Sonnet 5.5 foundation model only through the profile (`bedrock:InferenceProfileArn`).
+  - `scripts/check-aiops-rbac.sh` simulates the new policy.
+- `terraform apply` no longer waits for the agent's rollout (its readiness depends on Bedrock, by design).
+- Image tag `1.0.1`: rebuild and push it.
+
 ## v1.5.0 (2026-12-17)
 
 Everything in v1.4.0, plus the **AIOps incident agent** ([docs/aiops-agent.md](docs/aiops-agent.md)).
 
-- **Agent** (`agent/`, image `joindevops/expense-aiops-agent:1.0.0`). Python 3.13 with FastAPI.
+- **Agent** (`agent/`, image `joindevops/expense-aiops-agent:1.0.1`). Python 3.13 with FastAPI.
   - Receives the Alertmanager webhook, correlates alerts into incidents (2-minute window, 60-minute watch, 6-hour cap), and keeps its state in SQLite on a PVC.
   - Investigates with Claude Sonnet 5.5 on Claude in Amazon Bedrock (`anthropic.claude-sonnet-5-5`, `bedrock-mantle`, SigV4 from EKS Pod Identity).
   - 26 read-only tools: Prometheus, Alertmanager, Loki, Tempo, Kubernetes, Grafana, CloudWatch/ELB, GitHub and past incidents.

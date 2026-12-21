@@ -1,6 +1,6 @@
 # AIOps agent: PVC, Deployment and Service (namespace monitoring). Applied by Terraform
 # (terraform/aiops-agent.tf) through templatefile(); any other dollar-brace must be doubled.
-# Template variables: image, region, model_id, fallback_model_id, bedrock_base_url, effort,
+# Template variables: image, region, bedrock_api, model_id, fallback_model_id, bedrock_base_url, effort,
 # group_wait_seconds, watch_minutes, max_incident_hours, daily_token_budget, github_org,
 # incidents_repo, github_read_repos (JSON list), grafana_public_url, redact_emails.
 # A changed setting changes the env below and rolls the pod. Secrets are files the agent re-reads
@@ -65,6 +65,7 @@ spec:
           env:
             - { name: AWS_REGION, value: "${region}" }
             - { name: AIOPS_AWS_REGION, value: "${region}" }
+            - { name: AIOPS_BEDROCK_API, value: "${bedrock_api}" }
             - { name: AIOPS_BEDROCK_MODEL_ID, value: "${model_id}" }
             - { name: AIOPS_BEDROCK_FALLBACK_MODEL_ID, value: "${fallback_model_id}" }
             - { name: AIOPS_BEDROCK_BASE_URL, value: "${bedrock_base_url}" }
