@@ -2,7 +2,8 @@
 
 ## Agent 1.0.3 (2026-12-21)
 
-- `incidents_search` / `incidents_get` read the agent's own copy (`/data/incidents-repo`) first and the GitHub incidents repo second; a missing or private repo (HTTP 404) no longer fails the tool. Seen in INC-20261221-003.
+- `incidents_search` / `incidents_get` read the public GitHub incidents repo (your reviewed versions win) plus the agent's own copy (`/data/incidents-repo`) for incidents not committed yet. A missing or private repo (HTTP 404) no longer fails the tool. Seen in INC-20261221-003.
+- `scripts/get-incidents.sh`: copies only new incident files (committed ones are kept; `--update` overwrites), merges `index.json`, rebuilds `index.md`. Fixed on Git Bash for Windows (`/data/...` was rewritten to a Windows path).
 - **Always push a new tag.** The Deployment uses `imagePullPolicy: IfNotPresent`, so re-pushing an existing tag (1.0.2 was pushed twice) leaves nodes on the old image.
 
 ## Agent 1.0.2 (2026-12-21)

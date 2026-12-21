@@ -83,7 +83,17 @@ cd ../expense-incidents
 git status && git add -A && git commit -m "incidents: $(date -u +%F)" && git push
 ```
 
-Commit them regularly. The agent searches the repo's `index.json` for past incidents, so an incident helps later investigations only once it is pushed. The local copy on the PVC is lost if the PVC is deleted (§5.7).
+Create the GitHub repo **`aiops-02/expense-incidents` as public**: the agent then reads it anonymously, and with no write token it cannot change it.
+
+How the agent uses the two copies (`incidents_search`, `incidents_get`):
+- **the GitHub repo wins.** For any incident it has, the agent reads your reviewed, corrected version;
+- its own copy on the PVC covers incidents you have not pushed yet, so past incidents help even before you commit.
+
+`get-incidents.sh` protects your corrections:
+- it copies **new** incident files only. A file already committed in `expense-incidents` is kept (`kept …`), so re-running it never overwrites what you fixed. Use `--update` to take the agent's version again;
+- it merges `index.json` (your entries stay, new incidents are added) and rebuilds `index.md`.
+
+Workflow per incident: wait for **CLOSED** in Slack, run `scripts/get-incidents.sh`, correct the RCA Markdown if the agent got something wrong (and the matching `title`/`root_cause` in `index.json`, which is what search reads), then commit and push. Delete files you do not want to keep (e.g. failed investigations) before `git add`. The PVC copy is lost if the PVC is deleted (§5.7).
 
 ### 2.4 GitHub tokens (fine-grained personal access tokens)
 

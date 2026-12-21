@@ -170,3 +170,26 @@ async def test_incidents_read_local_copy_first(ctx, tmp_path):
     from aiops_agent.tools import incidents
     assert (await incidents.incidents_search(ctx, "MySQLDown"))[0]["id"] == "INC-20261221-003"
     assert (await incidents.incidents_get(ctx, "INC-20261221-003")) == "# INC-20261221-003 local"
+
+
+@respx.mock
+async def test_incidents_reviewed_repo_wins_over_local_copy(ctx, tmp_path):
+    ctx.settings.data_dir = str(tmp_path)
+    repo = tmp_path / "incidents-repo"
+    path = "incidents/2026/12/INC-20261221-003-probefailed.md"
+    (repo / "incidents/2026/12").mkdir(parents=True)
+    local_idx = [{"id": "INC-20261221-003", "title": "agent title", "path": path},
+                 {"id": "INC-20261221-004", "title": "only local", "path": "incidents/2026/12/INC-20261221-004-x.md"}]
+    (repo / "index.json").write_text(json.dumps(local_idx))
+    (repo / path).write_text("agent version")
+    api = "https://api.github.com/repos/aiops-02/expense-incidents/contents"
+    remote_idx = [{"id": "INC-20261221-003", "title": "reviewed title", "path": path}]
+    respx.get(f"{api}/index.json").mock(return_value=httpx.Response(
+        200, json={"content": base64.b64encode(json.dumps(remote_idx).encode()).decode()}))
+    respx.get(f"{api}/{path}").mock(return_value=httpx.Response(
+        200, json={"content": base64.b64encode(b"reviewed version").decode()}))
+    from aiops_agent.tools import incidents
+    out = await incidents.incidents_search(ctx, "title")
+    assert [(i["id"], i["title"]) for i in out] == [("INC-20261221-003", "reviewed title"),
+                                                     ("INC-20261221-004", "only local")]
+    assert await incidents.incidents_get(ctx, "INC-20261221-003") == "reviewed version"

@@ -1,6 +1,8 @@
-"""Past incidents, read only. First the agent's own copy (<data_dir>/incidents-repo, written for every
-incident, the same layout as the incidents repo), then the GitHub incidents repo (index.json + files) for
-incidents committed from elsewhere or before the PVC existed. Missing repo = local only."""
+"""Past incidents, read only. Two sources:
+- the GitHub incidents repo (index.json + files): what a human reviewed, corrected and committed; it WINS
+  for any incident it has;
+- the agent's own copy (<data_dir>/incidents-repo, same layout), for incidents not committed yet.
+A missing, private or rate-limited repo means local only."""
 
 from __future__ import annotations
 
@@ -40,9 +42,12 @@ async def _remote_index(ctx: ToolContext) -> list[dict]:
 
 
 async def _index(ctx: ToolContext) -> list[dict]:
-    local = _local_index(ctx)
-    seen = {i.get("id") for i in local}
-    return local + [i for i in await _remote_index(ctx) if i.get("id") not in seen]
+    remote = await _remote_index(ctx)
+    for i in remote:
+        i["source"] = "incidents repo (reviewed)"
+    seen = {i.get("id") for i in remote}
+    local = [{**i, "source": "agent copy (not committed yet)"} for i in _local_index(ctx) if i.get("id") not in seen]
+    return remote + local
 
 
 async def incidents_search(ctx: ToolContext, query: str) -> object:
@@ -62,19 +67,25 @@ async def incidents_get(ctx: ToolContext, id: str) -> object:
         raise ToolError("id must look like INC-20261217-001")
     for inc in await _index(ctx):
         if inc.get("id") == id:
+            if inc.get("source", "").startswith("incidents repo"):
+                base = f"{ctx.settings.github_api_url}/repos/{ctx.settings.github_org}/{ctx.settings.incidents_repo}"
+                try:
+                    data = await get_json(ctx, f"{base}/contents/{inc['path']}",
+                                          params={"ref": ctx.settings.incidents_branch}, headers=headers(ctx))
+                    return base64.b64decode(data.get("content", "")).decode("utf-8", errors="replace")
+                except ToolError:
+                    pass  # fall back to the agent's copy
             f = (_local(ctx) / inc["path"]).resolve()
             if f.is_relative_to(_local(ctx).resolve()) and f.is_file():
                 return f.read_text(encoding="utf-8", errors="replace")
-            base = f"{ctx.settings.github_api_url}/repos/{ctx.settings.github_org}/{ctx.settings.incidents_repo}"
-            data = await get_json(ctx, f"{base}/contents/{inc['path']}",
-                                  params={"ref": ctx.settings.incidents_branch}, headers=headers(ctx))
-            return base64.b64decode(data.get("content", "")).decode("utf-8", errors="replace")
+            raise ToolError(f"{id}: file {inc['path']} not readable")
     raise ToolError(f"{id} not found in index.json")
 
 
 TOOLS = [
     Tool("incidents_search",
-         "Search past incidents (index.json of the incidents repo) by words: alert names, services, symptoms. "
+         "Search past incidents (the reviewed incidents repo, plus the agent's own not-yet-committed copies) "
+         "by words: alert names, services, symptoms. "
          "Use it first: have we seen this before?",
          {"query": s("Words, e.g. 'MySQLDown backend 5xx'")}, incidents_search),
     Tool("incidents_get", "The full Markdown RCA of a past incident.", {"id": s("Incident ID, INC-YYYYMMDD-NNN")},
