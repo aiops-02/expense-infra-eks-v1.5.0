@@ -578,19 +578,30 @@ The inhibition test needs the `alertmanager` binary next to `amtool` (the workst
 
 ## Destroy
 
+**1. On the workstation** (it has `kubectl` for the cluster): the cleanup that used to stop a destroy halfway.
+
 ```bash
-scripts/pre-destroy.sh                # cleanup first (below); safe to run again
-cd terraform && terraform plan -destroy -out destroy.tfplan && terraform apply destroy.tfplan
+cd ~/expense-infra-eks-v1.5.0 && git pull
+bash scripts/pre-destroy.sh          # safe to run again
 ```
 
-`scripts/pre-destroy.sh` (v1.5.0) does the cleanup that used to stop a destroy halfway:
-1. copies the AIOps agent's incident files to `../expense-incidents` (its PVC is deleted);
-2. deletes the drills;
-3. deletes the 5 TargetGroupBindings while the LB controller still runs, so it deregisters the pods and releases
-   the finalizers (and removes a finalizer itself if one is still there after 5 minutes);
-4. drops the agent's Grafana service account and token from the Terraform state: without the grafana binding,
-   Grafana's URL answers 503 and the destroy would fail with `Error reading service account`. They live in
-   Grafana's own database, which the destroy deletes.
+It copies the AIOps agent's incident files to `../expense-incidents` (if that clone exists there; the agent's
+PVC is deleted), deletes the drills, and deletes the 5 TargetGroupBindings while the LB controller still runs,
+so it deregisters the pods and releases the finalizers (it removes a finalizer itself if one is still there after
+5 minutes).
+
+**2. On the laptop** (it has the Terraform state):
+
+```bash
+cd terraform
+terraform state rm 'grafana_service_account_token.aiops_agent[0]' 'grafana_service_account.aiops_agent[0]'
+terraform plan -destroy -out destroy.tfplan     # review: only "destroy"
+terraform apply destroy.tfplan
+```
+
+The `state rm` is needed because step 1 removed the grafana binding: Grafana's URL now answers 503, and the
+destroy would fail with `Error reading service account`. The service account lives in Grafana's own database,
+which the destroy deletes. (If `state rm` says `No matching objects found`, they are already gone: go on.)
 
 Terraform removes it in reverse: our manifests (target group bindings deregister their pods while the LB controller,
 its IAM access and the target groups still exist) → Helm releases → namespaces

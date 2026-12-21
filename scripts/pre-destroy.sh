@@ -1,36 +1,42 @@
 #!/usr/bin/env bash
-# Cleanup BEFORE `terraform destroy`, so the destroy runs through in one go. Run it from the laptop (where the
-# Terraform state is), with kubectl pointing at the cluster:
-#   scripts/pre-destroy.sh            then:  cd terraform && terraform destroy
+# Cleanup BEFORE `terraform destroy`, so the destroy runs through in one go.
+# Run it on the WORKSTATION (it has kubectl for the cluster); then run the destroy on the LAPTOP (it has the
+# Terraform state). The commands for the laptop are printed at the end.
+#   bash scripts/pre-destroy.sh
 # Steps (each one is safe to run again):
-#   1. Copy the AIOps agent's incident files out (its PVC is deleted by the destroy).
+#   1. Copy the AIOps agent's incident files out (its PVC is deleted by the destroy), into ../expense-incidents
+#      if that clone exists here.
 #   2. Delete the drills (manifests in drills/).
 #   3. Delete the 5 TargetGroupBindings while the AWS Load Balancer Controller still runs, so it deregisters the
 #      pods and releases the finalizers (a binding stuck on its finalizer is what used to stop the destroy).
 #      A binding still there after 5 minutes gets its finalizer removed.
-#   4. Drop the agent's Grafana service account + token from the Terraform state. Without the grafana binding,
-#      Grafana's public URL answers 503 and Terraform could not read them (the destroy would fail at refresh).
-#      They live in Grafana's own database, which the destroy deletes anyway.
+# On the laptop, before the destroy: drop the agent's Grafana service account + token from the Terraform state.
+# Without the grafana binding, Grafana's URL answers 503 and the destroy would fail with
+# "Error reading service account". They live in Grafana's own database, which the destroy deletes anyway.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export MSYS_NO_PATHCONV=1  # Git Bash on Windows: keep /data/... paths as they are
 
 step() { echo; echo "==> $*"; }
 
-step "1/4 Save the agent's incidents"
+step "1/3 Save the agent's incidents"
 if kubectl -n monitoring get deploy aiops-agent >/dev/null 2>&1; then
-  bash scripts/get-incidents.sh || echo "   (could not copy the incidents; continuing)"
+  if [ -d ../expense-incidents ]; then
+    bash scripts/get-incidents.sh || echo "   (could not copy the incidents; continuing)"
+  else
+    echo "   no ../expense-incidents clone here: skipped (clone it first if you want the agent's RCA files)"
+  fi
 else
   echo "   agent not running: nothing to save"
 fi
 
-step "2/4 Delete drills"
+step "2/3 Delete drills"
 for f in drills/*.yaml drills/db/*.yaml; do
   [ -f "$f" ] && kubectl delete -f "$f" --ignore-not-found --wait=false >/dev/null 2>&1
 done
 kubectl get deploy,sts,job -A --no-headers 2>/dev/null | grep -i drill || echo "   no drill workloads left"
 
-step "3/4 Delete the TargetGroupBindings (the LB controller deregisters the pods)"
+step "3/3 Delete the TargetGroupBindings (the LB controller deregisters the pods)"
 bindings=(expense/frontend expense/frontend-api monitoring/alertmanager monitoring/grafana monitoring/prometheus)
 for b in "${bindings[@]}"; do
   kubectl -n "${b%%/*}" delete targetgroupbinding "${b##*/}" --ignore-not-found --wait=false >/dev/null 2>&1
@@ -50,14 +56,8 @@ if [ "$(kubectl get targetgroupbindings -A --no-headers 2>/dev/null | wc -l)" -n
 fi
 kubectl get targetgroupbindings -A 2>&1 | sed 's/^/   /'
 
-step "4/4 Drop the agent's Grafana service account from the Terraform state"
-for r in 'grafana_service_account_token.aiops_agent[0]' 'grafana_service_account.aiops_agent[0]'; do
-  if terraform -chdir=terraform state list 2>/dev/null | grep -qxF "$r"; then
-    terraform -chdir=terraform state rm "$r"
-  fi
-done
-echo "   done"
-
 echo
-echo "Cleanup finished. Now:"
-echo "  cd terraform && terraform plan -destroy -out destroy.tfplan && terraform apply destroy.tfplan"
+echo "Cleanup finished. Now on the LAPTOP, in the terraform folder:"
+echo "  terraform state rm 'grafana_service_account_token.aiops_agent[0]' 'grafana_service_account.aiops_agent[0]'"
+echo "  terraform plan -destroy -out destroy.tfplan"
+echo "  terraform apply destroy.tfplan"
