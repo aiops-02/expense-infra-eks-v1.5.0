@@ -27,11 +27,26 @@ class Clock:
 
 
 class FakeSlack:
-    def __init__(self) -> None:
-        self.posts: list[tuple[str, list[str]]] = []
+    """threaded=False: the webhook (post() returns "webhook"). threaded=True: the Web API (ts per message)."""
 
-    async def post(self, header: str, sections: list[str]) -> bool:
+    def __init__(self, threaded: bool = False) -> None:
+        self.threaded = threaded
+        self.posts: list[tuple[str, list[str]]] = []
+        self.threads: list[str | None] = []  # thread_ts of each post (None = channel message)
+        self.updates: list[tuple[str, str]] = []  # (ts, header)
+        self.uploads: list[tuple[str, str, str]] = []  # (filename, thread_ts, content)
+
+    async def post(self, header: str, sections: list[str], *, thread_ts: str | None = None) -> str | None:
         self.posts.append((header, sections))
+        self.threads.append(thread_ts if self.threaded else None)
+        return f"ts-{len(self.posts)}" if self.threaded else "webhook"
+
+    async def update(self, ts: str, header: str, sections: list[str]) -> bool:
+        self.updates.append((ts, header))
+        return True
+
+    async def upload(self, filename: str, content: str, *, thread_ts: str, title: str = "") -> bool:
+        self.uploads.append((filename, thread_ts, content))
         return True
 
     def headers(self) -> list[str]:

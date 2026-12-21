@@ -193,3 +193,47 @@ async def test_incidents_reviewed_repo_wins_over_local_copy(ctx, tmp_path):
     assert [(i["id"], i["title"]) for i in out] == [("INC-20261221-003", "reviewed title"),
                                                      ("INC-20261221-004", "only local")]
     assert await incidents.incidents_get(ctx, "INC-20261221-003") == "reviewed version"
+
+
+@respx.mock
+async def test_slack_web_api_thread_update_upload():
+    api = "https://slack.com/api"
+    posts = respx.post(f"{api}/chat.postMessage").mock(side_effect=[
+        httpx.Response(200, json={"ok": True, "ts": "111.1"}), httpx.Response(200, json={"ok": True, "ts": "111.2"})])
+    upd = respx.post(f"{api}/chat.update").mock(return_value=httpx.Response(200, json={"ok": True, "ts": "111.1"}))
+    geturl = respx.post(f"{api}/files.getUploadURLExternal").mock(return_value=httpx.Response(
+        200, json={"ok": True, "upload_url": "https://files.slack.com/upload/v1/abc", "file_id": "F1"}))
+    put = respx.post("https://files.slack.com/upload/v1/abc").mock(return_value=httpx.Response(200, text="OK"))
+    done = respx.post(f"{api}/files.completeUploadExternal").mock(return_value=httpx.Response(200, json={"ok": True}))
+    async with httpx.AsyncClient() as http:
+        s = SlackSink("", http, bot_token=lambda: "xoxb-test", channel="C123", backoff=0)
+        assert s.threaded
+        root = await s.post("🔴 [INC-1] OPENED", ["a"])
+        reply = await s.post("🧭 [INC-1] RCA", ["b"], thread_ts=root)
+        assert (root, reply) == ("111.1", "111.2")
+        assert posts.calls[0].request.headers["authorization"] == "Bearer xoxb-test"
+        assert "thread_ts" not in json.loads(posts.calls[0].request.content)
+        assert json.loads(posts.calls[1].request.content)["thread_ts"] == "111.1"
+        assert await s.update(root, "✅ [INC-1] CLOSED", [])
+        assert json.loads(upd.calls[0].request.content)["ts"] == "111.1"
+        assert await s.upload("INC-1-x.md", "# INC-1 mail a@b.com", thread_ts=root, title="INC-1")
+        assert b"length=" in geturl.calls[0].request.content
+        assert put.calls[0].request.content == b"# INC-1 mail [email]"  # redacted before upload
+        body = json.loads(done.calls[0].request.content)
+        assert body == {"files": [{"id": "F1", "title": "INC-1"}], "channel_id": "C123", "thread_ts": "111.1"}
+
+
+@respx.mock
+async def test_slack_web_api_errors():
+    api = "https://slack.com/api"
+    scope = respx.post(f"{api}/files.getUploadURLExternal").mock(
+        return_value=httpx.Response(200, json={"ok": False, "error": "missing_scope"}))
+    rl = respx.post(f"{api}/chat.postMessage").mock(side_effect=[
+        httpx.Response(429, headers={"retry-after": "0"}), httpx.Response(200, json={"ok": True, "ts": "9.9"})])
+    async with httpx.AsyncClient() as http:
+        s = SlackSink("", http, bot_token="xoxb-t", channel="C1", backoff=0)
+        assert await s.upload("a.md", "x", thread_ts="1.1") is False
+        assert scope.call_count == 1  # missing_scope is not retried
+        assert await s.post("h", []) == "9.9" and rl.call_count == 2  # 429 waits and retries
+        nothreads = SlackSink("", http)
+        assert not nothreads.threaded and await nothreads.update("1.1", "h", []) is False

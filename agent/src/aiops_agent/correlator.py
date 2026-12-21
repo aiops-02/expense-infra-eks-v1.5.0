@@ -2,7 +2,12 @@
 
 Alerts are stored when they arrive (the webhook answers at once); a tick loop every few seconds
 moves incidents whose timers are due. All timers are absolute UTC timestamps in SQLite, so a
-restart re-arms them, and the `sent` table keeps Slack posts from repeating."""
+restart re-arms them, and the `sent` table keeps Slack posts from repeating.
+
+Slack (agent 1.1.0): an incident is announced on the first tick after its first alert (seconds, not after the
+2-minute window). With a bot token every later message is a reply in that incident's thread, new firing/resolved
+alerts are batched into the thread each tick, the root message is edited to show the current state, and the
+final incident Markdown is uploaded to the thread at CLOSED. With only a webhook: plain channel messages."""
 
 from __future__ import annotations
 
@@ -19,6 +24,7 @@ from .config import Settings
 from .investigator import Result, first_message
 from .rca import FOLLOWUP_SCHEMA, RCA_SCHEMA, index_entry, render_index_md, render_markdown, slug
 from .redact import redact
+from .sinks.slack import WEBHOOK
 from .store import SEVERITY_RANK, Alert, Incident, Store, iso, parse
 from .webhook import AMPayload, normalise_ts
 
@@ -26,7 +32,11 @@ log = logging.getLogger(__name__)
 
 
 class SlackLike(Protocol):
-    async def post(self, header: str, sections: list[str]) -> bool: ...
+    @property
+    def threaded(self) -> bool: ...
+    async def post(self, header: str, sections: list[str], *, thread_ts: str | None = None) -> str | None: ...
+    async def update(self, ts: str, header: str, sections: list[str]) -> bool: ...
+    async def upload(self, filename: str, content: str, *, thread_ts: str, title: str = "") -> bool: ...
 
 
 class RepoLike(Protocol):
@@ -120,6 +130,11 @@ class Correlator:
 
     # ------------------------------------------------------------------ timers
     async def tick(self) -> None:
+        for inc in self.store.active_incidents():
+            if not self.store.was_sent(inc.id, "announced"):
+                await self._announce(inc)
+        for inc in self.store.active_incidents():
+            await self._flush_updates(inc)
         now = self.clock()
         active = self.store.active_incidents()
         m.ACTIVE_INCIDENTS.set(len(active))
@@ -167,8 +182,14 @@ class Correlator:
         m.BUDGET_EXHAUSTED.set(1 if budget_spent else 0)
         if self.store.mark_sent(inc_id, "opened", iso(now)):
             self.store.add_timeline(inc_id, iso(now), "incident opened; agent investigating")
-            await self._post_opened(inc, alerts, budget_spent)
             await self._commit(inc_id, "opened")
+            if budget_spent:
+                await self._say(inc_id, f"⏸️ [{inc_id}] Investigation skipped: daily token budget reached",
+                                ["The alerts are recorded; the incident stays open for its watch window."])
+            elif self.slack.threaded:
+                await self._say(inc_id, f"🔎 [{inc_id}] Investigating {len(alerts)} alert(s)",
+                                ["Read-only investigation (metrics, logs, traces, Kubernetes, dashboards, repos, past "
+                                 "incidents); nothing is changed in the cluster. RCA in ~5-10 min, in this thread."])
 
         if budget_spent:
             await self._fail(inc_id, "investigation skipped: daily budget reached", post=False)
@@ -201,6 +222,7 @@ class Correlator:
             inc = self.store.get_incident(inc_id)
             assert inc
             await self._post_rca(inc, result)
+            await self._update_root(inc_id)
         self._requeue(inc_id)
 
     async def _fail(self, inc_id: str, reason: str, *, model: str = "", post: bool = True) -> None:
@@ -217,13 +239,14 @@ class Correlator:
         if post:
             alerts = self.store.alerts_for(inc_id)
             dashboards = sorted({a.annotations.get("dashboard", "") for a in alerts} - {""})
-            await self.slack.post(
-                f"⚠️ [{inc_id}] INVESTIGATION FAILED — {reason}",
+            await self._say(
+                inc_id, f"⚠️ [{inc_id}] INVESTIGATION FAILED — {reason}",
                 [f"*Alerts:* {', '.join(sorted({a.alertname for a in alerts}))}",
                  ("*Dashboards:* " + ", ".join(f"{self.s.grafana_public_url}{d}" for d in dashboards))
                  if dashboards else "",
                  self._ref(inc_id, inc.path, "Evidence gathered so far"),
-                 "The incident stays open for an hour: a new alert retries the investigation."])
+                 f"The incident stays open for {self.s.watch_minutes} min: a new alert retries the investigation."])
+            await self._update_root(inc_id)
 
     def _requeue(self, inc_id: str) -> None:
         """Alerts that arrived during the investigation start one follow-up at once (no extra wait)."""
@@ -268,8 +291,8 @@ class Correlator:
             self._save_followup(inc, fu, n, now, reset_watch=True)
             m.INVESTIGATIONS.labels(result="failed").inc()
             await self._commit(inc_id, f"follow-up {n}")
-            await self.slack.post(f"⚠️ [{inc_id}] FOLLOW-UP {n} — investigation failed: {result.error}",
-                                  [f"*New alerts:* {', '.join(names)}", link])
+            await self._say(inc_id, f"⚠️ [{inc_id}] FOLLOW-UP {n} — investigation failed: {result.error}",
+                            [f"*New alerts:* {', '.join(names)}", link])
             self._requeue(inc_id)
             return
 
@@ -287,11 +310,13 @@ class Correlator:
             fu["split_into"] = new_id
             self._save_followup(inc, fu, n, now, reset_watch=False)
             await self._commit(inc_id, f"follow-up {n}")
-            await self.slack.post(
-                f"🔁 [{inc_id}] FOLLOW-UP {n} — not related, split into {new_id}",
+            await self._say(
+                inc_id, f"🔁 [{inc_id}] FOLLOW-UP {n} — not related, split into {new_id}",
                 [f"*New alerts:* {', '.join(names)}",
                  f"*Why unrelated* (confidence {out['related_confidence']:.2f}): {out['related_reason']}",
-                 f"{new_id} gets its own investigation.", link])
+                 f"{new_id} gets its own investigation"
+                 + (" and its own thread." if self.slack.threaded else "."), link])
+            await self._update_root(inc_id)
             return
 
         self._save_followup(inc, fu, n, now, reset_watch=True)
@@ -303,7 +328,8 @@ class Correlator:
         if out.get("root_cause_changed"):
             sections.append(f"*Revised root cause:* {out['revised_root_cause']}")
         sections += [self._remediation_text(out.get("remediation", [])), link]
-        await self.slack.post(f"🔁 [{inc_id}] FOLLOW-UP {n}", sections)
+        await self._say(inc_id, f"🔁 [{inc_id}] FOLLOW-UP {n}", sections)
+        await self._update_root(inc_id)
         self._requeue(inc_id)
 
     def _save_followup(self, inc: Incident, fu: dict[str, Any], n: int, now: datetime, *, reset_watch: bool) -> None:
@@ -316,6 +342,7 @@ class Correlator:
 
     # ------------------------------------------------------------------ close
     async def _close(self, inc: Incident) -> None:
+        await self._flush_updates(inc)  # the last resolved alerts go into the thread before CLOSED
         now = self.clock()
         alerts = self.store.alerts_for(inc.id)
         firing = sorted({f"{a.alertname} ({a.namespace})" if a.namespace else a.alertname
@@ -331,15 +358,17 @@ class Correlator:
         link = self._ref(inc.id, inc2.path, "Incident file")
         mins = int(duration.total_seconds() // 60)
         if firing:
-            await self.slack.post(
-                f"⚠️ [{inc.id}] CLOSED — still firing: {', '.join(firing)}",
+            await self._say(
+                inc.id, f"⚠️ [{inc.id}] CLOSED — still firing: {', '.join(firing)}",
                 [f"*{inc2.title or inc.id}* · open {mins} min · watch window over.",
                  "These alerts are still firing: the agent stops watching, *on-call please take a look*.",
                  link])
         else:
-            await self.slack.post(f"✅ [{inc.id}] CLOSED", [
+            await self._say(inc.id, f"✅ [{inc.id}] CLOSED", [
                 f"*{inc2.title or inc.id}* · open {mins} min · all alerts resolved, nothing new for "
                 f"{self.s.watch_minutes} min.", link])
+        await self._update_root(inc.id)
+        await self._upload_file(inc.id)
 
     @staticmethod
     def _closure_text(status: str, firing: list[str], duration: timedelta) -> str:
@@ -400,16 +429,84 @@ class Correlator:
             return f"<{self.repo.file_url(path or '')}|{label}>"
         return f"{label}: `{path}` (copy with `scripts/get-incidents.sh`, then commit to {self.s.incidents_repo})"
 
-    async def _post_opened(self, inc: Incident, alerts: list[Alert], budget_spent: bool) -> None:
+    # ------------------------------------------------------------------ slack thread
+    async def _announce(self, inc: Incident) -> None:
+        """The incident's first Slack message, on the first tick after its first alert. With a bot token it is the
+        root of the incident's thread."""
+        now = self.clock()
+        if not self.store.mark_sent(inc.id, "announced", iso(now)):
+            return
+        if self.store.was_sent(inc.id, "opened"):
+            return  # announced by an agent before 1.1.0 (OPENED at investigation start): do not repeat it
+        header, sections = self._root_content(inc)
+        ts = await self.slack.post(header, sections)
+        rows = self.store.timeline_since(inc.id, 0)
+        self.store.update_incident(inc.id, slack_ts=ts, slack_cursor=rows[-1][0] if rows else 0)
+
+    async def _flush_updates(self, inc: Incident) -> None:
+        """New firing/resolved alerts since the last post, as one reply in the thread (threads only)."""
+        inc = self.store.get_incident(inc.id) or inc
+        if not self.slack.threaded or not inc.slack_ts or inc.slack_ts == WEBHOOK:
+            return
+        rows = self.store.timeline_since(inc.id, inc.slack_cursor)
+        if not rows:
+            return
+        events = [e for _, _, e in rows if e.startswith(("firing:", "resolved:"))]
+        if events:
+            lines = [("🟥 " if e.startswith("firing:") else "🟩 ") + e for e in events[:30]]
+            if len(events) > 30:
+                lines.append(f"… and {len(events) - 30} more")
+            if not await self.slack.post(f"📣 [{inc.id}] Alert update", ["\n".join(lines)], thread_ts=inc.slack_ts):
+                return  # retried next tick
+        self.store.update_incident(inc.id, slack_cursor=rows[-1][0])
+
+    async def _say(self, inc_id: str, header: str, sections: list[str]) -> str | None:
+        """A message about an incident: a reply in its thread when there is one, else a channel message."""
+        inc = self.store.get_incident(inc_id)
+        ts = inc.slack_ts if inc and self.slack.threaded and inc.slack_ts != WEBHOOK else None
+        return await self.slack.post(header, sections, thread_ts=ts)
+
+    def _root_content(self, inc: Incident) -> tuple[str, list[str]]:
+        inc = self.store.get_incident(inc.id) or inc
+        alerts = self.store.alerts_for(inc.id)
         lines = [f"• `{a.alertname}` {a.severity} {a.namespace} since {a.starts_at[:19]}Z" for a in alerts[:15]]
         if len(alerts) > 15:
             lines.append(f"… and {len(alerts) - 15} more")
-        extra = (f"Split from {inc.parent_id}. " if inc.parent_id else "")
-        tail = ("*Investigation skipped: daily token budget reached.*" if budget_spent
-                else "RCA in ~5-10 min. Read-only investigation; nothing is changed in the cluster.")
-        await self.slack.post(f"🔴 [{inc.id}] OPENED — investigating",
-                              [f"*Severity:* {inc.severity} · *Alerts:* {len(alerts)}. {extra}", "\n".join(lines),
-                               tail])
+        title = inc.title or inc.id
+        if inc.state == "CLOSED":
+            still = sorted({a.alertname for a in alerts if a.status == "firing"})
+            header = (f"⚠️ [{inc.id}] CLOSED — still firing: {', '.join(still)}" if still
+                      else f"✅ [{inc.id}] CLOSED — {title}")
+        elif inc.status == "investigation-failed":
+            header = f"⚠️ [{inc.id}] INVESTIGATION FAILED — watching"
+        elif inc.rca:
+            fu = f" · {inc.followups} follow-up(s)" if inc.followups else ""
+            header = f"🧭 [{inc.id}] RCA — {title}{fu}"
+        else:
+            header = f"🔴 [{inc.id}] OPENED — investigating"
+        extra = f"Split from {inc.parent_id}. " if inc.parent_id else ""
+        tail = ("Updates, the RCA and (at close) the incident file are in this thread." if self.slack.threaded
+                else f"Collecting related alerts for {self.s.group_wait_seconds} s, then the RCA (~5-10 min). "
+                     "Read-only investigation; nothing is changed in the cluster.")
+        return header, [f"*Severity:* {inc.severity} · *Alerts:* {len(alerts)}. {extra}", "\n".join(lines), tail]
+
+    async def _update_root(self, inc_id: str) -> None:
+        inc = self.store.get_incident(inc_id)
+        if inc and self.slack.threaded and inc.slack_ts and inc.slack_ts != WEBHOOK:
+            await self.slack.update(inc.slack_ts, *self._root_content(inc))
+
+    async def _upload_file(self, inc_id: str) -> None:
+        """The final incident Markdown, attached to the thread at CLOSED (download it and commit it as is)."""
+        inc = self.store.get_incident(inc_id)
+        if not (inc and inc.path and self.slack.threaded and inc.slack_ts and inc.slack_ts != WEBHOOK):
+            return
+        try:
+            text = (self.local_repo / inc.path).read_text(encoding="utf-8")
+        except OSError:
+            return
+        name = inc.path.rsplit("/", 1)[-1]
+        if await self.slack.upload(name, text, thread_ts=inc.slack_ts, title=f"{inc.id} — {inc.title or 'incident'}"):
+            self.store.add_timeline(inc_id, iso(self.clock()), f"incident file uploaded to Slack: {name}")
 
     async def _post_rca(self, inc: Incident, result: Result) -> None:
         rca = inc.rca or {}
@@ -419,9 +516,11 @@ class Correlator:
         for e in rca.get("evidence", [])[:3]:
             url = explore_link(self.s.grafana_public_url, e.get("datasource", "none"), e.get("query_or_ref", ""))
             ev.append(f"• {e['claim']}" + (f" (<{url}|Explore>)" if url else ""))
-        model_note = "" if (result.model or "") in ("", self.s.bedrock_model_id) else f" · model {result.model}"
+        # Bedrock reports the bare model name (claude-sonnet-5-5) for the profile ID (global.anthropic.claude-…)
+        used = result.model or ""
+        model_note = "" if not used or self.s.bedrock_model_id.endswith(used) else f" · model {used}"
         limited = f" · _limit reached: {result.limited}_" if result.limited else ""
-        await self.slack.post(f"🧭 [{inc.id}] RCA — {rca.get('title', '')}", [
+        await self._say(inc.id, f"🧭 [{inc.id}] RCA — {rca.get('title', '')}", [
             f"*Summary:* {rca.get('summary', '')}",
             f"*Root cause* ({rca.get('root_cause_category', '')}): {rca.get('root_cause', '')}",
             ("*Evidence:*\n" + "\n".join(ev)) if ev else "",

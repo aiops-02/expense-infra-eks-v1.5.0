@@ -389,7 +389,7 @@ variable "enable_aiops_agent" {
 variable "aiops_agent_image" {
   description = "The agent's container image (built from agent/, README \"AIOps agent: build the image\")."
   type        = string
-  default     = "joindevops/expense-aiops-agent:1.0.4"
+  default     = "joindevops/expense-aiops-agent:1.1.0"
 }
 
 variable "bedrock_api" {
@@ -452,6 +452,29 @@ variable "slack_webhook_aiops" {
   validation {
     condition     = can(regex("^https://hooks[.]slack[.]com/", var.slack_webhook_aiops))
     error_message = "slack_webhook_aiops must be a Slack incoming webhook URL (https://hooks.slack.com/...)."
+  }
+}
+
+variable "slack_bot_token" {
+  description = "Optional Slack bot token (xoxb-…, scopes chat:write and files:write) for one thread per incident: the root message is posted at once and edited as the state changes, everything else is a reply, and the incident Markdown is uploaded at CLOSED. Empty = the incoming webhook (no threads). Needs slack_channel_id and the bot invited to that channel (docs/aiops-agent.md §2.2)."
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.slack_bot_token == "" || startswith(var.slack_bot_token, "xoxb-")
+    error_message = "slack_bot_token must be empty or a bot token starting with xoxb-."
+  }
+}
+
+variable "slack_channel_id" {
+  description = "Slack channel ID for the bot (e.g. C0123456789: channel name → View channel details → bottom). Required with slack_bot_token."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = (var.slack_channel_id == "" && var.slack_bot_token == "") || can(regex("^[CG][A-Z0-9]{8,}$", var.slack_channel_id))
+    error_message = "slack_channel_id must be a channel ID like C0123456789 (set it whenever slack_bot_token is set)."
   }
 }
 

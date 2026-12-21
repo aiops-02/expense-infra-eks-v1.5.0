@@ -14,11 +14,13 @@ def mk(settings, store, clock, inv=None):
 async def test_two_minute_window_one_opened_message(settings, store, clock):
     c, inv, slack, repo = mk(settings, store, clock)
     c.receive(payload("mysql-down.json"))
+    await c.tick()  # announced at once, before the 2-minute window ends
+    assert slack.headers() == ["🔴 [INC-20261217-001] OPENED — investigating"] and inv.calls == []
     clock.advance(seconds=30)
     c.receive(payload("backend-cannot-reach.json"))
     clock.advance(seconds=60)
     await c.tick()
-    assert slack.posts == []  # still collecting (window starts at the first alert, 120 s)
+    assert len(slack.posts) == 1 and inv.calls == []  # still collecting (window starts at the first alert)
     clock.advance(seconds=31)
     await c.tick()
     heads = slack.headers()
@@ -191,7 +193,7 @@ async def test_daily_budget_skips_investigation(settings, store, clock):
     store.add_tokens(clock(), settings.daily_token_budget)
     await _open(c, clock)
     assert inv.calls == []
-    assert "daily token budget" in slack.posts[0][1][-1]
+    assert any("daily token budget" in h for h in slack.headers())
 
 
 async def test_restart_recovery_no_duplicate_opened(settings, store, clock):
@@ -224,3 +226,80 @@ async def test_without_incidents_token_files_are_local_only(settings, store, clo
     rca_msg = slack.posts[-1][1]
     assert any("scripts/get-incidents.sh" in s for s in rca_msg)
     assert not any("github.com" in s for s in rca_msg)
+
+
+# ---------------------------------------------------------------- Slack threads (agent 1.1.0)
+def mkt(settings, store, clock, inv=None):
+    inv = inv or FakeInvestigator()
+    slack, repo = FakeSlack(threaded=True), FakeRepo(enabled=False)
+    return Correlator(settings, store, inv, slack, repo, clock, inline=True), inv, slack, repo
+
+
+async def test_thread_one_root_everything_else_in_it(settings, store, clock):
+    c, inv, slack, _ = mkt(settings, store, clock)
+    c.receive(payload("mysql-down.json"))
+    await c.tick()
+    assert slack.headers() == ["🔴 [INC-20261217-001] OPENED — investigating"] and slack.threads == [None]
+    root = "ts-1"
+    assert store.get_incident("INC-20261217-001").slack_ts == root
+
+    clock.advance(seconds=30)
+    c.receive(payload("backend-cannot-reach.json"))  # joins the window: posted as an alert update
+    await c.tick()
+    assert slack.headers()[-1] == "📣 [INC-20261217-001] Alert update"
+    assert "🟥 firing: BackendCannotReachMySQL" in slack.posts[-1][1][0]
+
+    clock.advance(seconds=91)
+    await c.tick()  # window over: investigating + RCA, both in the thread; root edited to RCA
+    heads = slack.headers()
+    assert heads[2].startswith("🔎 [INC-20261217-001] Investigating") and heads[3].startswith("🧭")
+    assert slack.threads[1:] == [root] * (len(slack.posts) - 1)
+    assert slack.updates[-1][0] == root and slack.updates[-1][1].startswith("🧭 [INC-20261217-001] RCA — ")
+
+    # resolve everything, wait out the watch window: CLOSED in the thread, root edited, file uploaded
+    c.receive(payload("mysql-down.json", status="resolved"))
+    c.receive(payload("backend-cannot-reach.json", status="resolved"))
+    clock.advance(minutes=61)
+    await c.tick()
+    assert slack.threads[1:] == [root] * (len(slack.posts) - 1)  # still only one root message
+    assert any(h.startswith("✅ [INC-20261217-001] CLOSED") for h in slack.headers())
+    assert slack.updates[-1][1].startswith("✅ [INC-20261217-001] CLOSED")
+    name, thread, content = slack.uploads[-1]
+    assert thread == root and name.startswith("INC-20261217-001-") and name.endswith(".md")
+    assert "INC-20261217-001" in content
+
+
+async def test_split_gets_its_own_thread(settings, store, clock):
+    c, inv, slack, _ = mkt(settings, store, clock)
+    await _open(c, clock)
+    inv.results.append(Result(output=followup(related=False, related_confidence=0.9), model="m"))
+    root1 = store.get_incident("INC-20261217-001").slack_ts
+    clock.advance(minutes=5)
+    c.receive(make_alert("PodCrashLooping", "fx", "2026-12-17T10:40:00Z"))
+    clock.advance(seconds=121)
+    await c.tick()
+    await c.tick()  # the split incident is announced on the next tick
+    i = next(n for n, h in enumerate(slack.headers()) if "split into INC-20261217-002" in h)
+    assert slack.threads[i] == root1
+    j = next(n for n, h in enumerate(slack.headers()) if h.startswith("🔴 [INC-20261217-002] OPENED"))
+    assert slack.threads[j] is None  # a new root message: its own thread
+    assert store.get_incident("INC-20261217-002").slack_ts not in (None, root1)
+
+
+async def test_webhook_mode_has_no_alert_updates_or_uploads(settings, store, clock):
+    c, inv, slack, _ = mk(settings, store, clock)
+    c.receive(payload("mysql-down.json"))
+    await c.tick()
+    clock.advance(seconds=30)
+    c.receive(payload("backend-cannot-reach.json"))
+    await c.tick()
+    assert slack.headers() == ["🔴 [INC-20261217-001] OPENED — investigating"]
+    assert slack.updates == [] and slack.uploads == []
+
+
+async def test_incident_from_before_threads_is_not_announced_again(settings, store, clock):
+    c, inv, slack, _ = mkt(settings, store, clock)
+    c.receive(payload("mysql-down.json"))
+    store.mark_sent("INC-20261217-001", "opened", "2026-12-17T10:00:00Z")  # an older agent already posted OPENED
+    await c.tick()
+    assert not any(h.startswith("🔴") for h in slack.headers())

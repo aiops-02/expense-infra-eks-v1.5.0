@@ -1,5 +1,15 @@
 # Changelog
 
+## Agent 1.1.0 (2026-12-21)
+
+- **One Slack thread per incident** (optional `slack_bot_token` + `slack_channel_id`, scopes `chat:write`, `files:write`):
+  - the root message is posted within seconds of the first alert, not after the 2-minute window;
+  - everything else is a reply in the thread: "investigating", new firing/resolved alerts (batched per tick), the RCA, follow-ups, splits, CLOSED;
+  - the root message is edited to show the current state;
+  - the final `INC-….md` is uploaded to the thread at CLOSED.
+  A split incident gets its own thread. Without a bot token the incoming webhook is used as before, but OPENED is also posted at once.
+- New SQLite columns `incidents.slack_ts` and `incidents.slack_cursor`, added automatically on start.
+
 ## Agent 1.0.4 (2026-12-21)
 
 - Same code as 1.0.3. The `1.0.3` image on Docker Hub was built from a checkout that had not pulled, so it contains 1.0.2. Build with `scripts/build-agent.sh` from now on: it refuses a stale checkout or a tag that does not match the code.

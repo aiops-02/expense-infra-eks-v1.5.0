@@ -1,7 +1,7 @@
 # AIOps agent: PVC, Deployment and Service (namespace monitoring). Applied by Terraform
 # (terraform/aiops-agent.tf) through templatefile(); any other dollar-brace must be doubled.
 # Template variables: image, region, bedrock_api, model_id, fallback_model_id, bedrock_base_url, effort,
-# group_wait_seconds, watch_minutes, max_incident_hours, daily_token_budget, github_org,
+# group_wait_seconds, watch_minutes, max_incident_hours, daily_token_budget, github_org, slack_channel_id,
 # incidents_repo, github_read_repos (JSON list), grafana_public_url, redact_emails.
 # A changed setting changes the env below and rolls the pod. Secrets are files the agent re-reads
 # on use (no restart needed after a rotation).
@@ -75,6 +75,7 @@ spec:
             - { name: AIOPS_MAX_INCIDENT_HOURS, value: "${max_incident_hours}" }
             - { name: AIOPS_DAILY_TOKEN_BUDGET, value: "${daily_token_budget}" }
             - { name: AIOPS_GITHUB_ORG, value: "${github_org}" }
+            - { name: AIOPS_SLACK_CHANNEL_ID, value: "${slack_channel_id}" }
             - { name: AIOPS_INCIDENTS_REPO, value: "${incidents_repo}" }
             - { name: AIOPS_GITHUB_READ_REPOS, value: '${github_read_repos}' }
             - { name: AIOPS_GRAFANA_PUBLIC_URL, value: "${grafana_public_url}" }

@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS incidents (
   rca_json TEXT,
   followups_json TEXT NOT NULL DEFAULT '[]',
   model TEXT,
-  parent_id TEXT
+  parent_id TEXT,
+  slack_ts TEXT,                           -- the incident's Slack root message (thread); 'webhook' = no thread
+  slack_cursor INTEGER NOT NULL DEFAULT 0  -- last timeline rowid already posted to the thread
 );
 CREATE TABLE IF NOT EXISTS alerts (
   fingerprint TEXT NOT NULL,
@@ -59,6 +61,12 @@ CREATE TABLE IF NOT EXISTS sent (
 );
 CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 """
+
+# Columns added after 1.0: (table, column, definition). Applied on start to databases created earlier.
+MIGRATIONS = [
+    ("incidents", "slack_ts", "TEXT"),
+    ("incidents", "slack_cursor", "INTEGER NOT NULL DEFAULT 0"),
+]
 
 
 def iso(dt: datetime) -> str:
@@ -89,6 +97,8 @@ class Incident:
     followups_json: str = "[]"
     model: str | None = None
     parent_id: str | None = None
+    slack_ts: str | None = None
+    slack_cursor: int = 0
 
     @property
     def rca(self) -> dict[str, Any] | None:
@@ -126,6 +136,10 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        for table, col, definition in MIGRATIONS:
+            cols = {r[1] for r in self._db.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
 
     def ping(self) -> bool:
         with self._lock:
@@ -251,6 +265,14 @@ class Store:
                 "SELECT ts, event FROM timeline WHERE incident_id = ? ORDER BY ts, rowid", (inc_id,)
             ).fetchall()
         return [(r[0], r[1]) for r in rows]
+
+    def timeline_since(self, inc_id: str, rowid: int) -> list[tuple[int, str, str]]:
+        """(rowid, ts, event) after rowid: what the Slack thread has not seen yet."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT rowid, ts, event FROM timeline WHERE incident_id = ? AND rowid > ? ORDER BY rowid",
+                (inc_id, rowid)).fetchall()
+        return [(r[0], r[1], r[2]) for r in rows]
 
     def add_evidence(self, inc_id: str, ts: str, tool: str, args: dict[str, Any], duration_ms: int, size: int,
                      error: str | None) -> None:

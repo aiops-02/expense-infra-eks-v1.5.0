@@ -31,6 +31,7 @@ locals {
   aiops_secret_data = {
     "webhook-token"          = try(random_password.aiops_webhook[0].result, "")
     "slack-webhook-url"      = var.slack_webhook_aiops
+    "slack-bot-token"        = var.slack_bot_token
     "github-read-token"      = var.github_read_token
     "github-incidents-token" = var.github_incidents_token
     "grafana-token"          = try(grafana_service_account_token.aiops_agent[0].key, "")
@@ -49,6 +50,7 @@ locals {
     max_incident_hours = var.aiops_max_incident_hours
     daily_token_budget = var.aiops_daily_token_budget
     github_org         = var.github_org
+    slack_channel_id   = var.slack_channel_id
     incidents_repo     = var.incidents_repo
     github_read_repos  = jsonencode(var.github_read_repos)
     grafana_public_url = "https://${local.fqdns.grafana}"

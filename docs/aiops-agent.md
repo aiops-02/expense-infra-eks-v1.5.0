@@ -29,7 +29,7 @@ The agent never changes anything. Every remediation in an RCA is a suggestion wi
 | AWS | **read**: CloudWatch `GetMetricData`/`ListMetrics`/`DescribeAlarms`; ELB `Describe*` (target health). **Write:** `bedrock:InvokeModel` / `InvokeModelWithResponseStream` only: on the inference profile `bedrock_model_id` (and `bedrock_fallback_model_id` if set), and on the foundation model behind it only when called through that profile | IAM role `expense-eks-aiops-agent` via EKS Pod Identity, no access keys ([`aiops-agent.tf`](../terraform/aiops-agent.tf)) |
 | GitHub app/infra repos | **read**: files, commits, code search in `github_read_repos` | repo allowlist in code; optional read-only token |
 | GitHub `expense-incidents` | **read** (past incidents, anonymous: the repo is public). **No write** while `github_incidents_token` is empty (the default: you commit by hand). With the token: commits to `incidents/**.md`, `index.md`, `index.json` on `main` | fine-grained token with Contents read/write on that repo only; path prefix enforced in `sinks/incidents_repo.py` |
-| Slack | **write**: POST to one incoming webhook (`slack_webhook_aiops`) | the webhook URL can only post to its channel |
+| Slack | **write**: with a bot token (`slack_bot_token`): post, edit its own messages, upload files (`chat:write`, `files:write`), only in channels the bot was invited to. Without it: POST to one incoming webhook (`slack_webhook_aiops`) | the bot is in one channel; the webhook URL can only post to its channel |
 | Its own PVC | **write**: SQLite state at `/data` | read-only root filesystem, non-root, all capabilities dropped |
 
 The write paths are Slack, Bedrock inference and its PVC; the incidents repo is a fourth only if you give it the token (§5.8). There are no others, by design.
@@ -55,9 +55,30 @@ The agent's IAM role cannot request model access; that is an admin action on pur
 
 ### 2.2 Slack
 
-Use the **incoming webhook** of the existing alert channel. It may be the same URL as `slack_webhook_platform` / `slack_webhook_expense`. Put it in `terraform.tfvars` as `slack_webhook_aiops`.
+**Required:** the **incoming webhook** of the existing alert channel, as `slack_webhook_aiops` in `terraform.tfvars`. It may be the same URL as `slack_webhook_platform` / `slack_webhook_expense`.
 
-An incoming webhook cannot thread replies or edit messages. Every agent message therefore stands alone and starts with the incident ID: search the channel for `INC-20261217-001` to see one incident's story.
+**Recommended: one thread per incident (a Slack bot).** With only the webhook, every agent message is a separate channel message (an incoming webhook cannot reply in a thread or edit). With a bot token:
+- the agent posts the incident's **root message within seconds** of the first alert (`🔴 OPENED — investigating`, with the alerts);
+- everything else is a **reply in that thread**: "investigating", new firing/resolved alerts (batched), the RCA, follow-ups, splits, CLOSED;
+- the root message is **edited** to show the state (`🔴 OPENED` → `🧭 RCA — <title>` → `✅ CLOSED`), so the channel shows one line per incident;
+- at CLOSED the final **`INC-….md` is uploaded to the thread**: download it and commit it to the incidents repo as is;
+- a split incident gets its own thread; the old thread says where it went.
+
+Set up the bot once (about 5 minutes):
+1. <https://api.slack.com/apps> → **Create New App** → **From scratch** → name `aiops-agent`, pick the workspace.
+2. **OAuth & Permissions** → **Bot Token Scopes** → add **`chat:write`** and **`files:write`**. Nothing else (no `chat:write.public`: the bot can then post only where it was invited).
+3. **Install to Workspace** → copy the **Bot User OAuth Token** (`xoxb-…`).
+4. In the alert channel: `/invite @aiops-agent`.
+5. Channel ID: click the channel name → **About** → at the bottom, **Channel ID** (`C…`).
+6. In `terraform.tfvars`, then `terraform apply` (the token goes into the agent's Secret, the ID into its env):
+   ```hcl
+   slack_bot_token  = "xoxb-..."
+   slack_channel_id = "C0123456789"
+   ```
+
+Each student who runs the lab creates their own app in their own workspace. Without the bot everything still works, as separate channel messages.
+
+Alertmanager's own Slack notifications (`#expense-alerts`, `#platform-alerts`) are separate and unchanged.
 
 ### 2.3 The incidents repo `aiops-02/expense-incidents` (public)
 
@@ -111,7 +132,7 @@ You need neither token to start. If you add the write token later, keep the two 
 ```bash
 cd C:/devops/aiops-02/expense-infra-eks-v1.5.0
 docker login                                   # the joindevops (or your) Docker Hub account
-scripts/build-agent.sh joindevops/expense-aiops-agent:1.0.4 --push   # checks git pull + version, then builds and pushes
+scripts/build-agent.sh joindevops/expense-aiops-agent:1.1.0 --push   # checks git pull + version, then builds and pushes
 ```
 
 The image must be **public** on Docker Hub, because the nodes have no pull secret. If you use your own account, set `aiops_agent_image` in `terraform.tfvars`. GitHub Actions (`.github/workflows/agent.yml`) runs the tests and a build check on every push, but never pushes an image.
@@ -122,7 +143,7 @@ The image must be **public** on Docker Hub, because the nodes have no pull secre
 slack_webhook_aiops = "https://hooks.slack.com/services/..."   # the existing alert channel (the only required new value)
 # github_read_token  = "github_pat_..."                         # optional, read-only
 # github_incidents_token = ""                                   # empty = you commit RCAs by hand (default)
-# aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.4"
+# aiops_agent_image    = "joindevops/expense-aiops-agent:1.1.0"
 ```
 
 All AIOps variables, with defaults, are in [`terraform/variables.tf`](../terraform/variables.tf) (section "AIOps agent") and commented in `terraform.tfvars.example`.

@@ -61,8 +61,10 @@ class App:
         tools = all_tools()
         ctx = ToolContext(settings=settings, http=self.http, now=utcnow)
         self.investigator = Investigator(settings, self.client, tools, ctx, self.store, utcnow)
+        # Bot token + channel ID: one thread per incident; without them: the incoming webhook (no threads).
         self.slack = SlackSink(lambda: settings.secret("slack-webhook-url"), self.http,
-                               redact_emails=settings.redact_emails)
+                               bot_token=lambda: settings.secret("slack-bot-token"),
+                               channel=lambda: settings.slack_channel_id, redact_emails=settings.redact_emails)
         self.repo = IncidentsRepo(settings.github_api_url, settings.github_org, settings.incidents_repo,
                                   settings.incidents_branch, lambda: settings.secret("github-incidents-token"), self.http,
                                   redact_emails=settings.redact_emails)

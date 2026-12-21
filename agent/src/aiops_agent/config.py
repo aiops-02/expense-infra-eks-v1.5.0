@@ -52,6 +52,7 @@ class Settings(BaseSettings):
 
     # ---- GitHub
     github_api_url: str = "https://api.github.com"
+    slack_channel_id: str = ""  # with the slack-bot-token secret: one thread per incident (Slack Web API)
     github_org: str = "aiops-02"
     incidents_repo: str = "expense-incidents"
     incidents_branch: str = "main"

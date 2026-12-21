@@ -1,6 +1,6 @@
 [project]
 name = "aiops-agent"
-version = "1.0.4"
+version = "1.1.0"
 description = "Read-only AIOps incident agent for the expense EKS stack (Claude Sonnet 5.5 on Amazon Bedrock)"
 requires-python = ">=3.11"
 # Exact pins (checked 2026-12-17, monitoring/versions.md). anthropic 2.x sends API version
