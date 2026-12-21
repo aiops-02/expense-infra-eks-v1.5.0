@@ -13,7 +13,7 @@
 locals {
   aiops_count = var.enable_aiops_agent ? 1 : 0
 
-  # Grafana admin login: the same committed lab Secret Grafana itself uses (not typed twice).
+  # Grafana admin login: the same committed I want a sprint-based AI development. Okay, you can ultimately what I want is there will be a sprint dashboard running whenever there will be 3 roles: developer, tester, and then DevOps. Okay, so if there is a sprint request for developer agent should trigger, develop the code and push it to the GitHub, and whenever the code is successfully published into the main branch, a new commit comes into the main branch, then testing should trigger and it should test the test cases. Whenever the test cases are success, then DevOps agent should trigger and then deploy it into the production. Okay,lab Secret Grafana itself uses (not typed twice).
   grafana_admin = yamldecode(file("${local.k8s_dir}/platform/grafana-admin.yaml")).stringData
 
   # Bedrock models the agent may call: the primary and, if set, the refusal fallback.
