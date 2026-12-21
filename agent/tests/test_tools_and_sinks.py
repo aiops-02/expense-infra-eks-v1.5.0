@@ -10,7 +10,16 @@ import respx
 from aiops_agent.rca import RCA_SCHEMA, explore_link
 from aiops_agent.sinks.incidents_repo import IncidentsRepo, PathNotAllowed, check_path
 from aiops_agent.sinks.slack import SlackSink, build_payload
-from aiops_agent.tools import ToolContext, ToolError, all_tools, github_read, grafana, kubernetes, loki, prometheus
+from aiops_agent.tools import (
+    ToolContext,
+    ToolError,
+    all_tools,
+    github_read,
+    grafana,
+    kubernetes,
+    loki,
+    prometheus,
+)
 
 
 @pytest.fixture
@@ -18,13 +27,14 @@ def ctx(settings, clock):
     return ToolContext(settings=settings, http=httpx.AsyncClient(), now=clock)
 
 
-def test_tool_definitions_are_strict():
+def test_tool_definitions():
     tools = all_tools()
     names = [t.name for t in tools]
     assert names == sorted(names)
+    # no "strict": Bedrock's grammar budget is kept for the RCA json_schema (seen live, 2026-12-21)
+    assert not [t.name for t in tools if "strict" in t.definition()]
     for t in tools:
         d = t.definition()
-        assert d["strict"] is True
         sch = d["input_schema"]
         assert sch["additionalProperties"] is False and sorted(sch["required"]) == sorted(sch["properties"])
     # no tool can write: nothing named like a mutation
@@ -132,3 +142,14 @@ async def test_incidents_search(ctx):
     from aiops_agent.tools import incidents
     out = await incidents.incidents_search(ctx, "MySQLDown backend")
     assert out[0]["id"] == "INC-20261210-001"
+
+
+def test_tool_input_is_validated_strict_or_not():
+    tools = {t.name: t for t in all_tools()}
+    loose = tools["loki_labels"]
+    filled = loose.check_input({})  # missing nullable arguments count as null
+    assert set(filled) == set(loose.properties) and all(v is None for v in filled.values())
+    with pytest.raises(ToolError, match="invalid arguments"):
+        loose.check_input({"bogus": 1})
+    with pytest.raises(ToolError, match="invalid arguments"):
+        tools["prom_query"].check_input({"query": 5})

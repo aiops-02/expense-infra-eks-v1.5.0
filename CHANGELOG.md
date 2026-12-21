@@ -1,5 +1,10 @@
 # Changelog
 
+## Agent 1.0.2 (2026-12-21)
+
+- **Tools are no longer sent as `strict`.** Bedrock rejected the first live investigation: "Too many strict tools (26). The maximum number of strict tools supported is 20". Below that, it also limits nullable parameters (16) across strict tools, and the strict tools share one grammar budget with the RCA's `json_schema` ("The compiled grammar is too large"). The RCA's structured output keeps the guarantee; tool inputs are validated against the same schemas in code (`Tool.check_input`), and invalid arguments go back to the model as a tool error.
+- Image tag `1.0.2`: rebuild and push it.
+
 ## Agent 1.0.1 (2026-12-21)
 
 - **Bedrock route.** In us-east-1, Claude Sonnet 5.5 has no In-Region routing, and `bedrock-mantle` returned 404 for it. The agent now calls `bedrock-runtime` with the Global inference profile `global.anthropic.claude-sonnet-5-5` (new variable `bedrock_api`, default `runtime`; `mantle` keeps the old route).

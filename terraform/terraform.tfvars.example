@@ -36,7 +36,7 @@ slack_webhook_aiops = "https://hooks.slack.com/services/..."
 # github_read_token = "github_pat_..."
 
 # The image you built and pushed (README "AIOps agent: build the image").
-# aiops_agent_image = "joindevops/expense-aiops-agent:1.0.1"
+# aiops_agent_image = "joindevops/expense-aiops-agent:1.0.2"
 
 # Model: Claude Sonnet 5.5 on Claude in Amazon Bedrock (enable model access in the Bedrock console first).
 # bedrock_api               = "runtime"                              # runtime (default) | mantle

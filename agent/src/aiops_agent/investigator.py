@@ -131,6 +131,7 @@ class Investigator:
         try:
             if tool is None:
                 raise ToolError(f"unknown tool {block.name}")
+            args = tool.check_input(args)
             out = await asyncio.wait_for(tool.fn(self.tool_ctx, **args), timeout=90)
             text = out if isinstance(out, str) else dumps(out)
             TOOL_CALLS.labels(tool=block.name, result="ok").inc()

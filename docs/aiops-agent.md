@@ -101,8 +101,8 @@ You need neither token to start. If you add the write token later, keep the two 
 ```bash
 cd C:/devops/aiops-02/expense-infra-eks-v1.5.0
 docker login                                   # the joindevops (or your) Docker Hub account
-docker build -t joindevops/expense-aiops-agent:1.0.1 agent/
-docker push joindevops/expense-aiops-agent:1.0.1
+docker build -t joindevops/expense-aiops-agent:1.0.2 agent/
+docker push joindevops/expense-aiops-agent:1.0.2
 ```
 
 The image must be **public** on Docker Hub, because the nodes have no pull secret. If you use your own account, set `aiops_agent_image` in `terraform.tfvars`. GitHub Actions (`.github/workflows/agent.yml`) runs the tests and a build check on every push, but never pushes an image.
@@ -113,7 +113,7 @@ The image must be **public** on Docker Hub, because the nodes have no pull secre
 slack_webhook_aiops = "https://hooks.slack.com/services/..."   # the existing alert channel (the only required new value)
 # github_read_token  = "github_pat_..."                         # optional, read-only
 # github_incidents_token = ""                                   # empty = you commit RCAs by hand (default)
-# aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.1"
+# aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.2"
 ```
 
 All AIOps variables, with defaults, are in [`terraform/variables.tf`](../terraform/variables.tf) (section "AIOps agent") and commented in `terraform.tfvars.example`.
@@ -356,6 +356,7 @@ From then on, each change is one commit (`INC-…: opened|rca|follow-up N|closed
 ## 6. Known limits and decisions
 
 - **Why `bedrock-runtime`, not `bedrock-mantle` (found on 2026-12-21).** In us-east-1, Claude Sonnet 5.5 offers only **Geo** and **Global** inference routing; **In-Region** is not available. `bedrock-mantle` answers `404 The model 'anthropic.claude-sonnet-5-5' does not exist` for this account (with any `us.`/`global.` prefix too), while Opus 5.5 and Sonnet 5 work there. On `bedrock-runtime` the inference profiles `global.anthropic.claude-sonnet-5-5` and `us.anthropic.claude-sonnet-5-5` work, and the agent's full request shape (adaptive thinking, effort, strict tools, structured output, streaming) was tested there. If Sonnet 5.5 gets In-Region routing later, `bedrock_api = "mantle"` with `anthropic.claude-sonnet-5-5` switches back.
+- **Tool schemas are not `strict`.** On Bedrock, strict tools (max 20, max 16 nullable parameters) share a grammar budget with the RCA's `json_schema`; with the 26 tools strict, every investigation failed with HTTP 400. The agent validates tool inputs in code instead (`agent/src/aiops_agent/tools/__init__.py`). If you add tools, keep them non-strict.
 - **IAM, runtime.** Allowed: `bedrock:InvokeModel`/`InvokeModelWithResponseStream` on `arn:aws:bedrock:<region>:<account>:inference-profile/<bedrock_model_id>`, and on `arn:aws:bedrock:*::foundation-model/<model>` plus `arn:aws:bedrock:::foundation-model/<model>` (the form global profiles use) with the condition `bedrock:InferenceProfileArn` = that profile. If the self-test says `access denied`, look up the denied resource in CloudTrail.
 - **IAM, mantle (condition key).** The policy allows `bedrock-mantle:CreateInference` on `arn:aws:bedrock-mantle:us-east-1:<account>:project/*` with `bedrock-mantle:Model` = the model IDs. This follows the AWS Service Authorization Reference ("Amazon Bedrock Powered by AWS Mantle"). The exact value Bedrock puts in `bedrock-mantle:Model` is not documented with an example. If the self-test says `access denied` although model access is granted, check CloudTrail for the denied request's model value, and adjust `aiops_models` in `aiops-agent.tf` (for example to an ARN form). `scripts/check-aiops-rbac.sh` simulates the policy with the plain model ID.
 - **NetworkPolicy cannot filter by DNS name.** The agent may reach any address on port 443 (Bedrock, Slack, GitHub, AWS APIs). The Kubernetes RBAC, the IAM policy and the code's allowlists are what limit it.

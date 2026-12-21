@@ -1,7 +1,13 @@
 """Read-only investigation tools (spec §6.3).
 
 Every tool is a GET (or an AWS Describe/Get) against an allowlisted backend. There are no
-write tools. Schemas are strict: every property is required, optional ones are nullable."""
+write tools. Every property is required, optional ones are nullable.
+
+Tools are sent WITHOUT "strict" (decided 2026-12-21, from live Bedrock errors): Bedrock allows at most 20
+strict tools and 16 nullable parameters across them, and the strict tools share one grammar budget with the
+final answer's json_schema; with even a few strict tools the RCA schema did not fit ("The compiled grammar is
+too large"). The structured RCA output is the guarantee that matters, so it gets the budget. Tool inputs are
+validated against the same schemas in code (Tool.check_input) and errors go back to the model."""
 
 from __future__ import annotations
 
@@ -38,18 +44,32 @@ class Tool:
     properties: dict[str, Any]
     fn: ToolFn
 
-    def definition(self) -> dict[str, Any]:
+    @property
+    def input_schema(self) -> dict[str, Any]:
         return {
-            "name": self.name,
-            "description": self.description,
-            "strict": True,
-            "input_schema": {
-                "type": "object",
-                "properties": self.properties,
-                "required": list(self.properties),
-                "additionalProperties": False,
-            },
+            "type": "object",
+            "properties": self.properties,
+            "required": list(self.properties),
+            "additionalProperties": False,
         }
+
+    def definition(self) -> dict[str, Any]:
+        return {"name": self.name, "description": self.description, "input_schema": self.input_schema}
+
+    def check_input(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Validate the model's arguments against the schema (strict or not). A missing nullable argument
+        counts as null. Raises ToolError, which goes back to the model as an is_error tool_result."""
+        import jsonschema
+
+        args = dict(args)
+        for name, prop in self.properties.items():
+            if name not in args and "null" in (prop.get("type") or []):
+                args[name] = None
+        try:
+            jsonschema.validate(args, self.input_schema)
+        except jsonschema.ValidationError as e:
+            raise ToolError(f"invalid arguments for {self.name}: {e.message}") from None
+        return args
 
 
 def s(desc: str) -> dict[str, Any]:
@@ -134,3 +154,4 @@ def all_tools() -> list[Tool]:
     names = [t.name for t in tools]
     assert len(names) == len(set(names)), "duplicate tool name"
     return sorted(tools, key=lambda t: t.name)  # deterministic order keeps the prompt cache stable
+
