@@ -579,8 +579,18 @@ The inhibition test needs the `alertmanager` binary next to `amtool` (the workst
 ## Destroy
 
 ```bash
-cd terraform && terraform destroy     # one run, nothing to remove by hand first
+scripts/pre-destroy.sh                # cleanup first (below); safe to run again
+cd terraform && terraform plan -destroy -out destroy.tfplan && terraform apply destroy.tfplan
 ```
+
+`scripts/pre-destroy.sh` (v1.5.0) does the cleanup that used to stop a destroy halfway:
+1. copies the AIOps agent's incident files to `../expense-incidents` (its PVC is deleted);
+2. deletes the drills;
+3. deletes the 5 TargetGroupBindings while the LB controller still runs, so it deregisters the pods and releases
+   the finalizers (and removes a finalizer itself if one is still there after 5 minutes);
+4. drops the agent's Grafana service account and token from the Terraform state: without the grafana binding,
+   Grafana's URL answers 503 and the destroy would fail with `Error reading service account`. They live in
+   Grafana's own database, which the destroy deletes.
 
 Terraform removes it in reverse: our manifests (target group bindings deregister their pods while the LB controller,
 its IAM access and the target groups still exist) → Helm releases → namespaces
