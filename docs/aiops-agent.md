@@ -111,8 +111,7 @@ You need neither token to start. If you add the write token later, keep the two 
 ```bash
 cd C:/devops/aiops-02/expense-infra-eks-v1.5.0
 docker login                                   # the joindevops (or your) Docker Hub account
-docker build -t joindevops/expense-aiops-agent:1.0.3 agent/
-docker push joindevops/expense-aiops-agent:1.0.3
+scripts/build-agent.sh joindevops/expense-aiops-agent:1.0.3 --push   # checks git pull + version, then builds and pushes
 ```
 
 The image must be **public** on Docker Hub, because the nodes have no pull secret. If you use your own account, set `aiops_agent_image` in `terraform.tfvars`. GitHub Actions (`.github/workflows/agent.yml`) runs the tests and a build check on every push, but never pushes an image.
