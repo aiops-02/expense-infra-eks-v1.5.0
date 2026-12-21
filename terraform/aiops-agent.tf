@@ -192,7 +192,10 @@ resource "kubectl_manifest" "aiops_deployment" {
 
   yaml_body         = each.value
   server_side_apply = true
-  wait              = true
+  # Do not wait for the rollout: /readyz is false while Bedrock is unreachable or the model is not
+  # enabled, and that is by design (the Service still takes alerts). AIOpsAgentDown and
+  # AIOpsBedrockNotReady report it; waiting here would only hang `terraform apply` for 10 minutes.
+  wait_for_rollout = false
 
   depends_on = [
     helm_release.kps,
