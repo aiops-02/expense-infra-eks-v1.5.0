@@ -1,5 +1,9 @@
 # Changelog
 
+## Agent 1.0.4 (2026-12-21)
+
+- Same code as 1.0.3. The `1.0.3` image on Docker Hub was built from a checkout that had not pulled, so it contains 1.0.2. Build with `scripts/build-agent.sh` from now on: it refuses a stale checkout or a tag that does not match the code.
+
 ## Agent 1.0.3 (2026-12-21)
 
 - `incidents_search` / `incidents_get` read the public GitHub incidents repo (your reviewed versions win) plus the agent's own copy (`/data/incidents-repo`) for incidents not committed yet. A missing or private repo (HTTP 404) no longer fails the tool. Seen in INC-20261221-003.
