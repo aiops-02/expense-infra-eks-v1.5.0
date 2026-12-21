@@ -381,6 +381,21 @@ To start fresh, scale the Deployment to 0, delete the PVC, then run `terraform a
 
 From then on, each change is one commit (`INC-…: opened|rca|follow-up N|closed`), and the Slack messages link to the file on GitHub. The agent keeps writing the local copy as well. Before you switch, pull the repo once with your manual commits in it: the agent merges its index with the repo's `index.json`, so keep the two in step.
 
+### 5.9 Destroy and recreate
+
+The full steps are in the main [README, "Destroy"](../README.md#destroy). In short:
+
+1. **Workstation:** `bash scripts/pre-destroy.sh`. This saves the agent's incident files and deletes the drills and the TargetGroupBindings.
+2. **Laptop:**
+   - `terraform state rm 'grafana_service_account_token.aiops_agent[0]' 'grafana_service_account.aiops_agent[0]'`
+   - `terraform plan -destroy -out destroy.tfplan`
+   - `terraform apply destroy.tfplan`
+3. **Laptop:** run the leftover checks in the README.
+
+The destroy deletes the agent's PVC: its SQLite incident store and its local RCA copies. Copy out the RCAs you want to keep first, either from Slack or with step 1. After the next apply, the agent starts with an empty store and reads the committed RCAs from the incidents repo.
+
+Before you recreate, make sure the `aiops_agent_image` tag in `terraform.tfvars` exists on Docker Hub. If it doesn't, build and push it with `bash scripts/build-agent.sh <image:tag> --push` (§5.4). Without it the pod stays in `ImagePullBackOff`.
+
 ---
 
 ## 6. Known limits and decisions

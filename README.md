@@ -628,6 +628,23 @@ Drill leftovers are deleted with their namespaces. After the destroy: no EBS vol
 of the VPC, no Route 53 records `<host>.<domain>`, no `expense-loki-*`, `expense-tempo-*`, `expense-alb-logs-*`
 bucket left.
 
+**3. Check on the laptop** (AWS CLI only; each command should print nothing, `[]` or `0`):
+
+```bash
+terraform state list | wc -l                                          # 0
+aws eks list-clusters --region us-east-1 --query 'clusters[?@==`expense-eks`]'
+aws ec2 describe-volumes --region us-east-1 \
+  --filters Name=tag-key,Values=kubernetes.io/cluster/expense-eks --query 'Volumes[].VolumeId'
+aws elbv2 describe-load-balancers --region us-east-1 --query 'LoadBalancers[?starts_with(LoadBalancerName,`expense`)].LoadBalancerName'
+aws elbv2 describe-target-groups --region us-east-1 --query 'TargetGroups[?starts_with(TargetGroupName,`expense`)].TargetGroupName'
+aws s3 ls | grep -E 'expense-(loki|tempo|alb-logs)'
+aws iam get-role --role-name expense-eks-aiops-agent 2>&1 | grep -c NoSuchEntity   # 1 = gone
+```
+
+Anything left over: delete it in the console (it costs money), then note what it was. The AIOps agent's incident
+store (its PVC) is gone with the cluster; the RCAs you committed to `expense-incidents` stay, and a new agent reads
+them again after the next apply.
+
 Cost: about USD 0.36/hour while it runs with the default On-Demand nodes, about USD 0.31 with Spot (EKS control
 plane, NAT, nodes, ALB, workstation; S3 for logs and traces and the CloudWatch API calls of the dashboard are cents).
 Destroy after every class. The nodes (default `node_instance_type` t3.medium, 2 nodes, us-east-1, Linux; checked
