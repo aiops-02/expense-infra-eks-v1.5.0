@@ -153,3 +153,20 @@ def test_tool_input_is_validated_strict_or_not():
         loose.check_input({"bogus": 1})
     with pytest.raises(ToolError, match="invalid arguments"):
         tools["prom_query"].check_input({"query": 5})
+
+
+@respx.mock
+async def test_incidents_read_local_copy_first(ctx, tmp_path):
+    ctx.settings.data_dir = str(tmp_path)
+    repo = tmp_path / "incidents-repo"
+    (repo / "incidents/2026/12").mkdir(parents=True)
+    idx = [{"id": "INC-20261221-003", "title": "MySQL scaled to 0", "alerts": ["MySQLDown"], "opened": "2026-12-21",
+            "path": "incidents/2026/12/INC-20261221-003-probefailed.md"}]
+    (repo / "index.json").write_text(json.dumps(idx))
+    (repo / idx[0]["path"]).write_text("# INC-20261221-003 local")
+    # the GitHub repo does not exist (yet): 404 must not break the search
+    respx.get("https://api.github.com/repos/aiops-02/expense-incidents/contents/index.json").mock(
+        return_value=httpx.Response(404, json={"message": "Not Found"}))
+    from aiops_agent.tools import incidents
+    assert (await incidents.incidents_search(ctx, "MySQLDown"))[0]["id"] == "INC-20261221-003"
+    assert (await incidents.incidents_get(ctx, "INC-20261221-003")) == "# INC-20261221-003 local"

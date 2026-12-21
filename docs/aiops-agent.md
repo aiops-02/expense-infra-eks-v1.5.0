@@ -101,8 +101,8 @@ You need neither token to start. If you add the write token later, keep the two 
 ```bash
 cd C:/devops/aiops-02/expense-infra-eks-v1.5.0
 docker login                                   # the joindevops (or your) Docker Hub account
-docker build -t joindevops/expense-aiops-agent:1.0.2 agent/
-docker push joindevops/expense-aiops-agent:1.0.2
+docker build -t joindevops/expense-aiops-agent:1.0.3 agent/
+docker push joindevops/expense-aiops-agent:1.0.3
 ```
 
 The image must be **public** on Docker Hub, because the nodes have no pull secret. If you use your own account, set `aiops_agent_image` in `terraform.tfvars`. GitHub Actions (`.github/workflows/agent.yml`) runs the tests and a build check on every push, but never pushes an image.
@@ -113,7 +113,7 @@ The image must be **public** on Docker Hub, because the nodes have no pull secre
 slack_webhook_aiops = "https://hooks.slack.com/services/..."   # the existing alert channel (the only required new value)
 # github_read_token  = "github_pat_..."                         # optional, read-only
 # github_incidents_token = ""                                   # empty = you commit RCAs by hand (default)
-# aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.2"
+# aiops_agent_image    = "joindevops/expense-aiops-agent:1.0.3"
 ```
 
 All AIOps variables, with defaults, are in [`terraform/variables.tf`](../terraform/variables.tf) (section "AIOps agent") and commented in `terraform.tfvars.example`.

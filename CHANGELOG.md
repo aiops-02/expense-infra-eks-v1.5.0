@@ -1,5 +1,10 @@
 # Changelog
 
+## Agent 1.0.3 (2026-12-21)
+
+- `incidents_search` / `incidents_get` read the agent's own copy (`/data/incidents-repo`) first and the GitHub incidents repo second; a missing or private repo (HTTP 404) no longer fails the tool. Seen in INC-20261221-003.
+- **Always push a new tag.** The Deployment uses `imagePullPolicy: IfNotPresent`, so re-pushing an existing tag (1.0.2 was pushed twice) leaves nodes on the old image.
+
 ## Agent 1.0.2 (2026-12-21)
 
 - **Tools are no longer sent as `strict`.** Bedrock rejected the first live investigation: "Too many strict tools (26). The maximum number of strict tools supported is 20". Below that, it also limits nullable parameters (16) across strict tools, and the strict tools share one grammar budget with the RCA's `json_schema` ("The compiled grammar is too large"). The RCA's structured output keeps the guarantee; tool inputs are validated against the same schemas in code (`Tool.check_input`), and invalid arguments go back to the model as a tool error.

@@ -389,7 +389,7 @@ variable "enable_aiops_agent" {
 variable "aiops_agent_image" {
   description = "The agent's container image (built from agent/, README \"AIOps agent: build the image\")."
   type        = string
-  default     = "joindevops/expense-aiops-agent:1.0.2"
+  default     = "joindevops/expense-aiops-agent:1.0.3"
 }
 
 variable "bedrock_api" {
